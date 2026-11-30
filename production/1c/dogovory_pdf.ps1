@@ -38,10 +38,10 @@ if ($engine -eq $null) { Log ('ВНИМАНИЕ: ' + $noOcr) }
 # ---------- поиск показателей в тексте ----------
 # число: «1 500 000,00», «1500 000» (распознавание часто теряет пробел), «150000.00»
 $NUM = '(\d{1,4}(?:[  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)'
-$M2 = '(?:кв\.?\s*м\b\.?|кв\.?\s*м\.|м\s?2\b|м²|квадратн\w*\s+метр\w*)'
-$RUB = '(?:руб\w*\.?|₽|р\.)'
-$MONTH = '(\d{1,2}|январ[ья]|феврал[ья]|марта?|апрел[ья]|мая|май|июн[ья]|июл[ья]|августа?|сентябр[ья]|октябр[ья]|ноябр[ья]|декабр[ья])'
-$DATE = '«?(\d{1,2})»?\s*(?:\.|\s)\s*' + $MONTH + '\s*(?:\.|\s)\s*(\d{4})'
+$M2 = '(?:кв\.?\s*м\b\.?|кв\.?\s*м\.|кв\.?\s*метр\w*|м\.?\s*кв\.?|м\s?2\b|м²|квадратн\w*\s+метр\w*)'
+$RUB = '(?:руб\w*\.?|₽|р\.|rub\b|rur\b)'
+$MONTH = '(\d{1,2}|январ[ья]|феврал[ья]|марта?|апрел[ья]|мая|май|июн[ья]|июл[ья]|августа?|сентябр[ья]|октябр[ья]|ноябр[ья]|декабр[ья]|янв|фев|мар|апр|июн|июл|авг|сен|сент|окт|ноя|дек)'
+$DATE = '[«"]?(\d{1,2})[»"]?\s*(?:[./\-]|\s)\s*' + $MONTH + '\.?\s*(?:[./\-]|\s)\s*(\d{4})'
 
 function ToNum([string]$s) {
     $t = ($s -replace '[\s ]', '') -replace ',', '.'
@@ -50,12 +50,12 @@ function ToNum([string]$s) {
     return $null
 }
 function ToDate([string]$d, [string]$m, [string]$y) {
-    $names = @('январ', 'феврал', 'март', 'апрел', 'ма', 'июн', 'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр')
+    # месяц словом — по первым трём буквам («марта», «мар.», «сент.»)
+    $names = @('янв', 'фев', 'мар', 'апр', 'ма', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек')
     $mm = 0
     if ($m -match '^\d+$') { $mm = [int]$m } else {
         $low = $m.ToLower()
-        for ($i = 0; $i -lt 12; $i++) { if ($low.StartsWith($names[$i])) { $mm = $i + 1; break } }
-        if ($low.StartsWith('июн')) { $mm = 6 } elseif ($low.StartsWith('июл')) { $mm = 7 }
+        for ($i = 0; $i -lt 12; $i++) { if ($low.StartsWith($names[$i]) -and -not ($i -eq 4 -and $low.StartsWith('мар'))) { $mm = $i + 1; break } }
     }
     if ($mm -lt 1 -or $mm -gt 12 -or [int]$d -lt 1 -or [int]$d -gt 31) { return '' }
     try { return (Get-Date -Year ([int]$y) -Month $mm -Day ([int]$d)).ToString('yyyy-MM-dd') } catch { return '' }
@@ -102,9 +102,21 @@ function Quote([string]$flat, $m) {
     $b = [Math]::Min($flat.Length, $m.Index + $m.Length + 40)
     return ('…' + $flat.Substring($a, $b - $a).Trim() + '…')
 }
+# приведение текста к единому виду перед поиском
+function Normalize([string]$t) {
+    $t = $t -replace [char]0x00AD, ''                                   # мягкий перенос
+    $t = [regex]::Replace($t, '([А-Яа-яЁё])-\s*\r?\n\s*([а-яё])', '$1$2')  # перенос слова по слогам
+    $t = $t -replace '[“”„‟]', '"' -replace '[‘’‚‛]', "'" -replace '[–—―−]', '-'
+    $t = $t -replace '\s+', ' '
+    # «150.000,00» -> «150 000,00» (точка как разделитель тысяч)
+    $t = [regex]::Replace($t, '(?<![\d.,])(\d{1,3})\.(\d{3})(?:\.(\d{3}))?,(\d{2})(?![\d])', { param($m) $v = $m.Groups[1].Value + ' ' + $m.Groups[2].Value; if ($m.Groups[3].Success) { $v += ' ' + $m.Groups[3].Value }; return $v + ',' + $m.Groups[4].Value })
+    # «1 500 000-00» -> «1 500 000,00»
+    $t = [regex]::Replace($t, '(\d)-(\d{2})(?=\s*(?:\(|руб|р\.|₽))', '$1,$2')
+    return $t
+}
 function Find([string]$text) {
     $r = [ordered]@{}
-    $flat = ($text -replace '\s+', ' ')
+    $flat = Normalize $text
     $opt = [Text.RegularExpressions.RegexOptions]::IgnoreCase
 
     # номер и дата договора
