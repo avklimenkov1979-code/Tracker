@@ -125,39 +125,63 @@ function Find([string]$text) {
     }
     if ($best -ne $null) { $r['Площадь'] = (Checked $flat $best 1)[0]; $r['ЦитатаПлощадь'] = Quote $flat $best }
 
-    # ставка за 1 м²
-    $m = [regex]::Match($flat, $NUM + '\s*(?:\([^)]{0,150}\)\s*)?' + $RUB + '\s*(?:\d{1,2}\s*коп\w*\.?\s*)?(?:\([^)]{0,80}\)\s*)?(?:за|/|в)\s*(?:1\s*|один\s+)?' + $M2, $opt)
-    if ($m.Success) {
-        $r['Ставка'] = (Checked $flat $m 1)[0]
-        $r['ЦитатаСтавка'] = Quote $flat $m
-        # ставка за м² в год -> в месяц
-        $after = $flat.Substring($m.Index + $m.Length, [Math]::Min(40, $flat.Length - $m.Index - $m.Length)).ToLower()
-        if ($after -match '^\s*(?:\S+\s+){0,2}(?:в\s+год|год[ау]?\b|ежегодн)') { $r['Ставка'] = [Math]::Round($r['Ставка'] / 12, 2); $r['Проверить'] = 'ставка в договоре за год — пересчитана в месяц' }
+    # ---- цены: все суммы в рублях с окружением, лучшая ставка за м² и лучшая плата за помещение ----
+    # сумма: цифры, затем (необязательно) пропись в скобках, «руб.», копейки и снова пропись
+    $MONEY = $NUM + '\s*(?:\(([^)]{2,250})\)\s*)?' + $RUB + '(?:\s*\d{1,2}\s*коп\w*\.?)?(?:\s*\(([^)]{2,200})\))?'
+    $BAD = 'обеспечител|залог|гарантийн|депозит|штраф|пени|неустойк|коммунал|возмещ|переменн|электроэнерг|водоснабж|теплоснабж|страхов|госпошлин|задат|эксплуатацион|парков'
+    $bestRate = $null; $bestTotal = $null
+    foreach ($m in [regex]::Matches($flat, $MONEY, $opt)) {
+        $val = ToNum $m.Groups[1].Value
+        if ($val -eq $null -or $val -le 0) { continue }
+        $words = 0
+        foreach ($gi in 2, 3) { if ($words -eq 0 -and $m.Groups[$gi].Success) { $words = WordsToNum $m.Groups[$gi].Value } }
+        $viaWords = $false
+        if ($words -gt 0 -and [Math]::Abs($words - [Math]::Floor($val)) -gt 0.5) { $val = $words; $viaWords = $true }
+        $bStart = [Math]::Max(0, $m.Index - 220)
+        $before = $flat.Substring($bStart, $m.Index - $bStart).ToLower()
+        $near = $before.Substring([Math]::Max(0, $before.Length - 90))
+        $after = $flat.Substring($m.Index + $m.Length, [Math]::Min(160, $flat.Length - $m.Index - $m.Length)).ToLower()
+        $after60 = $after.Substring(0, [Math]::Min(60, $after.Length))
+        # сумма НДС («в т.ч. НДС 20% — 37 500 руб.») — не цена
+        if ($near -match 'ндс[^а-яё]{0,15}(?:в\s+размере|составляет|сумм\w*)?[^а-яё]{0,15}$') { continue }
+        $perM2 = ($after -match ('^\s*(?:\S+\s+){0,3}?(?:за|/|в)\s*(?:1\s*|один\s+|одн\w+\s+)?(?:\([^)]{0,20}\)\s*)?' + $M2)) -or
+            ($near -match ('(?:за|/)\s*(?:1|один|одн\w+)?\s*(?:\([^)]{0,20}\)\s*)?' + $M2 + '[^\d]{0,60}$'))
+        $perYear = ($after60 -match 'в\s+год|за\s+год|год[ау]?\b|ежегодн|годов') -and ($after60 -notmatch 'месяц')
+        $perMonth = ($after60 + ' ' + $near) -match 'месяц|ежемесячн'
+        $score = 0
+        if ($before -match 'арендн\w*\s+плат|плат\w*\s+за\s+(?:аренд|пользован|помещени)|ставк|стоимост\w*\s+аренд|размер\w*\s+(?:арендн|плат)') { $score += 3 }
+        if ($perMonth) { $score += 2 }
+        if ($perYear) { $score += 1 }
+        if ($near -match $BAD) { $score -= 10 }
+        $vat = ''
+        $tail = ($after + ' ' + $near)
+        if ($tail -match 'в\s*т(?:ом)?\.?\s*ч(?:исле)?\.?\s*ндс|включая\s+ндс|с\s+учет\w*\s+ндс|с\s+учёт\w*\s+ндс|с\s+ндс') { $vat = 'с НДС' }
+        elseif ($tail -match 'кроме\s+того\s+ндс|плюс\s+ндс|сверх\s+(?:того\s+)?ндс|ндс\s+начисляется\s+(?:дополнительно|сверх)|без\s+(?:учет\w*\s+|учёт\w*\s+)?ндс') { $vat = 'без НДС' }
+        elseif ($tail -match 'ндс\s+не\s+облага|не\s+облага\w*\s+ндс|без\s+ндс\s+в\s+связи|упрощенн') { $vat = 'не облагается' }
+        $c = [pscustomobject]@{ M = $m; Val = $val; Score = $score; Year = $perYear; Vat = $vat; Words = $viaWords }
+        if ($perM2) { if ($bestRate -eq $null -or $c.Score -gt $bestRate.Score) { $bestRate = $c } }
+        else { if ($bestTotal -eq $null -or $c.Score -gt $bestTotal.Score) { $bestTotal = $c } }
     }
-
-    # арендная плата в месяц: не ставка за м², лучше рядом со словом «месяц»
-    $best = $null
-    foreach ($m in [regex]::Matches($flat, '(?:арендн\w*\s+плат\w*|плат\w*\s+за\s+(?:аренд|пользован)\w*)[^\d]{0,150}?' + $NUM + '\s*(?:\([^)]{0,200}\)\s*)?' + $RUB, $opt)) {
-        $after = $flat.Substring($m.Index + $m.Length, [Math]::Min(60, $flat.Length - $m.Index - $m.Length))
-        if ([regex]::IsMatch($after, '^\s*(?:\d{1,2}\s*коп\w*\.?\s*)?(?:\([^)]*\)\s*)?(?:за|/|в)\s*(?:1\s*)?' + $M2, $opt)) { continue }
-        $near = $flat.Substring([Math]::Max(0, $m.Index - 60), [Math]::Min($flat.Length - [Math]::Max(0, $m.Index - 60), $m.Length + 200)).ToLower()
-        if ($best -eq $null) { $best = $m }
-        if ($near -match 'месяц|ежемесячн') { $best = $m; break }
+    if ($bestRate -ne $null -and $bestRate.Score -gt -5) {
+        $r['Ставка'] = $bestRate.Val
+        if ($bestRate.Year) { $r['Ставка'] = [Math]::Round($bestRate.Val / 12, 2); $r['Проверить'] = 'ставка в договоре за год — пересчитана в месяц' }
+        $r['ЦитатаСтавка'] = Quote $flat $bestRate.M
+        if ($bestRate.Vat -ne '') { $r['НДСставки'] = $bestRate.Vat }
     }
-    if ($best -ne $null) {
-        $chk = Checked $flat $best 1
-        $r['ВМесяц'] = $chk[0]
-        $r['ЦитатаВМесяц'] = Quote $flat $best
-        if ($chk[1] -ne '') { $r['Проверить'] = 'плата взята по сумме прописью (цифры распознаны иначе)' }
-        $near = $flat.Substring($best.Index, [Math]::Min($best.Length + 80, $flat.Length - $best.Index)).ToLower()
-        if ($near -match 'в\s+год|за\s+год|годов|ежегодн' -and $near -notmatch 'месяц|ежемесячн') { $r['ВМесяц'] = [Math]::Round($r['ВМесяц'] / 12, 2); $r['Проверить'] = 'плата в договоре за год — пересчитана в месяц' }
-        $tail = $flat.Substring($best.Index, [Math]::Min(300, $flat.Length - $best.Index)).ToLower()
-        if ($tail -match 'без\s+(?:учета\s+|учёта\s+)?ндс|ндс\s+не\s+облага|не\s+облага\w*\s+ндс') { $r['НДС'] = 'без НДС' }
-        elseif ($tail -match 'в\s+том\s+числе\s+ндс|включая\s+ндс|с\s+учетом\s+ндс|с\s+учётом\s+ндс|с\s+ндс|т\.\s*ч\.\s*ндс') { $r['НДС'] = 'с НДС' }
+    if ($bestTotal -ne $null -and $bestTotal.Score -ge 2) {
+        $r['ВМесяц'] = $bestTotal.Val
+        if ($bestTotal.Year) { $r['ВМесяц'] = [Math]::Round($bestTotal.Val / 12, 2); $r['Проверить'] = 'плата в договоре за год — пересчитана в месяц' }
+        $r['ЦитатаВМесяц'] = Quote $flat $bestTotal.M
+        if ($bestTotal.Vat -ne '') { $r['НДС'] = $bestTotal.Vat }
+        if ($bestTotal.Words) { $r['Проверить'] = 'плата взята по сумме прописью (цифры распознаны иначе)' }
     }
+    if (-not $r.Contains('НДС') -and $r.Contains('НДСставки')) { $r['НДС'] = $r['НДСставки'] }
     if (-not $r.Contains('НДС')) {
-        if ($flat -match '(?i)ндс\s+не\s+облага|не\s+облага\w*\s+ндс|упрощенн\w*\s+систем') { $r['НДС'] = 'без НДС' }
+        if ($flat -match '(?i)ндс\s+не\s+облага|не\s+облага\w*\s+ндс|упрощенн\w*\s+систем') { $r['НДС'] = 'не облагается' }
+        elseif ($flat -match '(?i)в\s*т(?:ом)?\.?\s*ч(?:исле)?\.?\s*ндс|включая\s+ндс') { $r['НДС'] = 'с НДС' }
     }
+    $m = [regex]::Match($flat, 'ндс\D{0,25}?(\d{1,2})\s*%', $opt)
+    if ($m.Success) { $r['СтавкаНДС'] = [int]$m.Groups[1].Value }
 
     # срок аренды — по приоритету: «срок аренды/действия … по <дата>», «действует до <дата>», «с <дата> по <дата>»,
     # «сроком на N месяцев» (от даты начала или договора); общий «срок … по <дата>» — последним (там бывают сроки оплаты)
@@ -202,7 +226,10 @@ function Find([string]$text) {
     # плата против площадь × ставка
     if ($r['Площадь'] -gt 0 -and $r['Ставка'] -gt 0 -and $r['ВМесяц'] -gt 0) {
         $calc = $r['Площадь'] * $r['Ставка']
-        if ([Math]::Abs($calc - $r['ВМесяц']) -gt $r['ВМесяц'] * 0.05) {
+        # ставка и плата могут быть указаны одна с НДС, другая без — тогда разница ровно на ставку НДС
+        $ok = $false
+        foreach ($k in 1.0, 1.2, 1.22, (1 / 1.2), (1 / 1.22)) { if ([Math]::Abs($calc * $k - $r['ВМесяц']) -le $r['ВМесяц'] * 0.05) { $ok = $true } }
+        if (-not $ok) {
             $r['Проверить'] = 'плата ' + $r['ВМесяц'] + ' не равна площадь × ставка = ' + [Math]::Round($calc, 2)
         }
     }
