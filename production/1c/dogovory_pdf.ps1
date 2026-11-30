@@ -256,6 +256,48 @@ function Find([string]$text) {
         }
     }
 
+    # ---- спецификация к договору поставки: номер, дата, срок поставки, сумма, предоплата ----
+    $m = [regex]::Match($flat, 'спецификац\w*\s*№\s*([\w\-/.]+)', $opt)
+    if ($m.Success) {
+        $r['НомерСпецификации'] = $m.Groups[1].Value.TrimEnd('.')
+        $near = $flat.Substring($m.Index, [Math]::Min(200, $flat.Length - $m.Index))
+        $d = [regex]::Match($near, $DATE, $opt)
+        if ($d.Success) { $r['ДатаСпецификации'] = ToDate $d.Groups[1].Value $d.Groups[2].Value $d.Groups[3].Value }
+    }
+    $POST = '(?:срок\w*\s+(?:поставки|отгрузки|изготовления|исполнения)|постав\w*\s+(?:товара\s+)?(?:осуществля\w*|производ\w*|выполня\w*)|отгруз\w*\s+(?:товара\s+)?(?:осуществля\w*|производ\w*)|товар\s+(?:должен\s+быть\s+)?(?:поставлен|отгружен)\w*)'
+    $m = [regex]::Match($flat, $POST + '[^.;]{0,160}?(?:до|не\s+позднее|по)\s+' + $DATE, $opt)
+    if ($m.Success) {
+        $r['СрокПоставкиДо'] = ToDate $m.Groups[1].Value $m.Groups[2].Value $m.Groups[3].Value
+        $r['ЦитатаСрокПоставки'] = Quote $flat $m
+    }
+    $m = [regex]::Match($flat, $POST + '[^.;]{0,160}?(\d{1,3})\s*(?:\([^)]{0,40}\)\s*)?(рабоч\w*|календарн\w*|банковск\w*)?\s*(дн\w*|день|недел\w*)', $opt)
+    if ($m.Success) {
+        $n = [int]$m.Groups[1].Value
+        if ($m.Groups[3].Value.ToLower().StartsWith('недел')) { $n = $n * 7; $r['ТипДней'] = 'календарных' }
+        elseif ($m.Groups[2].Value.ToLower().StartsWith('календ')) { $r['ТипДней'] = 'календарных' }
+        elseif ($m.Groups[2].Success -and $m.Groups[2].Value -ne '') { $r['ТипДней'] = 'рабочих' }
+        else { $r['ТипДней'] = 'календарных' }
+        $r['СрокДней'] = $n
+        $tail = $flat.Substring($m.Index + $m.Length, [Math]::Min(150, $flat.Length - $m.Index - $m.Length)).ToLower()
+        $r['ОтМомента'] = ''
+        if ($tail -match '(?:с\s+(?:момента|даты|дня)\s+)?(?:поступлени\w*|получени\w*|внесени\w*|осуществлени\w*)?\s*(?:пред)?оплат|аванс') { $r['ОтМомента'] = 'оплаты' }
+        elseif ($tail -match 'подписани') { $r['ОтМомента'] = 'подписания' }
+        elseif ($tail -match 'заявк') { $r['ОтМомента'] = 'заявки' }
+        if (-not $r.Contains('ЦитатаСрокПоставки')) { $r['ЦитатаСрокПоставки'] = Quote $flat $m }
+    }
+    foreach ($m in [regex]::Matches($flat, '(?:итого|всего|общая\s+(?:сумма|стоимость)|сумма\s+(?:спецификации|настоящей\s+спецификации)|стоимость\s+(?:товара|партии))[^\d]{0,80}?' + $MONEY, $opt)) {
+        $val = (Checked $flat $m 1)[0]
+        if ($val -gt 0) {
+            $r['СуммаСпецификации'] = $val
+            $r['ЦитатаСумма'] = Quote $flat $m
+            $tail = $flat.Substring($m.Index, [Math]::Min($m.Length + 120, $flat.Length - $m.Index)).ToLower()
+            if ($tail -match 'в\s*т(?:ом)?\.?\s*ч(?:исле)?\.?\s*ндс|включая\s+ндс|с\s+ндс|с\s+учет\w*\s+ндс') { $r['СуммаСНДС'] = 1 }
+        }
+    }
+    $m = [regex]::Match($flat, '(?:предоплат|авансов\w*\s+платеж|аванс)\w*[^%]{0,100}?(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?%', $opt)
+    if ($m.Success) { $r['Предоплата'] = [int]$m.Groups[1].Value }
+    elseif ($flat -match '(?i)100\s*%\s*предоплат|предоплат\w*\s+в\s+размере\s+100') { $r['Предоплата'] = 100 }
+
     # адрес помещения
     $m = [regex]::Match($flat, 'по\s+адресу\s*:?\s*(.{10,160}?)(?:;|,\s*(?:общ|кадастр|именуем|для\s|этаж\w*\s+\d|пом\.?\s*\d)|\s\(далее|\.\s+\d+\.\d)', $opt)
     if ($m.Success) { $r['Адрес'] = $m.Groups[1].Value.Trim() }
