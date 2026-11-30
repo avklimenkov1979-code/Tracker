@@ -132,22 +132,43 @@ function Find([string]$text) {
     foreach ($m in [regex]::Matches($flat, $NUM + '\s*(?:\([^)]{0,80}\)\s*)?' + $M2, $opt)) {
         $val = (Checked $flat $m 1)[0]
         if ($val -eq $null -or $val -le 0 -or $val -gt 1000000) { continue }
-        $after = $flat.Substring($m.Index + $m.Length, [Math]::Min(40, $flat.Length - $m.Index - $m.Length)).ToLower()
         # «500 руб. за 1 кв. м» — это ставка, «1 кв. м» — единица, не площадь
         $bs = [Math]::Max(0, $m.Index - 160)
         $before = $flat.Substring($bs, $m.Index - $bs).ToLower()
         $near = $before.Substring([Math]::Max(0, $before.Length - 70))
+        $near40 = $before.Substring([Math]::Max(0, $before.Length - 40))
         if ($near -match '(?:за|/)\s*$' -or $val -eq 1 -or $near -match 'руб\w*\.?\s*(?:\d{1,2}\s*коп\w*\.?\s*)?(?:\([^)]*\)\s*)?(?:за|/)\s*$') { continue }
         $score = 0
-        if ($near -match 'площад') { $score += 2 }
+        $kind = ''
+        if ($near -match 'площад|\bs\s*=') { $score += 2 }
         if ($near -match 'общ\w*\s+площад') { $score += 2 }
-        if ($before -match 'аренд|передава|переда\w+\s+в\s+аренд|помещени|нежил') { $score += 2 }
-        if ($near -match 'в\s+том\s+числе|в\s+т\.\s*ч\.|из\s+них|здани\w*\s+общ|земельн|участ|территор|этаж\w*\s+площад') { $score -= 3 }
-        [void]$areas.Add([pscustomobject]@{ M = $m; Val = $val; Score = $score; Index = $m.Index })
+        if ($before -match 'аренд|передава|переда\w+\s+в\s+аренд|помещени|нежил|объект\w*\s+аренд') { $score += 2 }
+        # итог по помещениям или «площадь арендуемого / передаваемого помещения» — лучший кандидат
+        if ($near -match 'итого|всего|общ\w*\s+площад\w*\s+(?:арендуем|передава|помещени|объект)|площад\w*\s+(?:арендуем|передава)\w*') { $score += 4; $kind = 'итог' }
+        # части помещения («в том числе», «из них»)
+        if ($near -match 'в\s+том\s+числе|в\s+т\.\s*ч\.|из\s+них|основн\w*\s+площад|вспомогат') { $score -= 3; $kind = 'часть' }
+        # здание, строение, участок, территория, этаж целиком — не арендуемая площадь
+        if ($near40 -match 'здани|строени|сооружени|корпус|земельн|участ|территор|этаж\w*\s+(?:общ|площад)') { $score -= 6; $kind = 'здание' }
+        # отдельное помещение из перечня («помещение № 12 площадью …»)
+        # номер ближайшего перед площадью помещения (последнее упоминание)
+        $nums = [regex]::Matches($near, '(?:помещени\w*|комнат\w*|кабинет\w*|бокс\w*|секци\w*)\s*(?:№|n\b|номер)\s*([\w\-/]+)')
+        if ($kind -eq '' -and $nums.Count -gt 0) { $kind = 'помещение ' + $nums[$nums.Count - 1].Groups[1].Value }
+        [void]$areas.Add([pscustomobject]@{ M = $m; Val = $val; Score = $score; Index = $m.Index; Kind = $kind })
     }
     $best = $null
     foreach ($a in $areas) { if ($best -eq $null -or $a.Score -gt $best.Score) { $best = $a } }
     if ($best -ne $null -and $best.Score -ge 2) { $r['Площадь'] = $best.Val; $r['ЦитатаПлощадь'] = Quote $flat $best.M }
+    # несколько разных помещений по номерам и нет итоговой площади — складываем
+    if ($best -ne $null -and $best.Kind -ne 'итог') {
+        $rooms = @{}
+        foreach ($a in $areas) { if ($a.Kind.StartsWith('помещение ') -and $a.Score -ge 2 -and -not $rooms.ContainsKey($a.Kind)) { $rooms[$a.Kind] = $a.Val } }
+        if ($rooms.Count -ge 2) {
+            $sum = 0.0; $parts = @()
+            foreach ($k in $rooms.Keys) { $sum += $rooms[$k]; $parts += ($k + ' — ' + $rooms[$k]) }
+            $r['Площадь'] = [Math]::Round($sum, 2)
+            $r['ЦитатаПлощадь'] = 'сумма помещений: ' + ($parts -join '; ')
+        }
+    }
 
     # ---- цены: все суммы в рублях с окружением, лучшая ставка за м² и лучшая плата за помещение ----
     # сумма: цифры, затем (необязательно) пропись в скобках, «руб.», копейки и снова пропись
@@ -271,6 +292,16 @@ function Find([string]$text) {
             $r['Проверить'] = 'плата ' + $r['ВМесяц'] + ' не равна площадь × ставка = ' + [Math]::Round($calc, 2)
         }
     }
+
+    # ---- аренда: обеспечительный платёж, число месяца для оплаты, назначение помещения ----
+    $m = [regex]::Match($flat, '(?:обеспечительн\w*|гарантийн\w*)\s+(?:платеж\w*|плат[её]ж\w*|взнос\w*|депозит\w*|сумм\w*)[^\d]{0,120}?' + $MONEY, $opt)
+    if ($m.Success) { $r['Обеспечительный'] = (Checked $flat $m 1)[0]; $r['ЦитатаОбеспечительный'] = Quote $flat $m }
+    elseif ($flat -match '(?i)обеспечительн\w*\s+плат[её]ж\w*[^.]{0,80}(?:в\s+размере|равн\w*)\s+(?:одн\w+|1)\s+(?:месячн|ежемесячн)') { $r['Обеспечительный'] = -1 }
+    $m = [regex]::Match($flat, '(?:арендн\w*\s+плат\w*|оплат\w*|плат[её]ж\w*)[^.;]{0,120}?(?:до|не\s+позднее|по)\s+(\d{1,2})\s*(?:-?го|-?е|\([^)]{0,20}\))?\s*(?:числа|дня|календарн\w*\s+дня)', $opt)
+    if ($m.Success -and [int]$m.Groups[1].Value -ge 1 -and [int]$m.Groups[1].Value -le 31) { $r['ДеньОплаты'] = [int]$m.Groups[1].Value }
+    if ($flat -match '(?i)(?:авансом|предоплат\w*|вперед|вперёд|за\s+текущий\s+месяц)') { $r['ОплатаВперед'] = 1 }
+    $m = [regex]::Match($flat, '(?:для\s+(?:использования|размещения)\s+(?:его\s+)?(?:под|в\s+качестве)?|под\s+(?:размещение|использование)|целевое\s+назначение\s*:?|для\s+целей)\s*([^.,;()]{3,50})', $opt)
+    if ($m.Success) { $r['Назначение'] = $m.Groups[1].Value.Trim() }
 
     # ---- спецификация к договору поставки: номер, дата, срок поставки, сумма, предоплата ----
     $m = [regex]::Match($flat, 'спецификац\w*\s*№\s*([\w\-/.]+)', $opt)
