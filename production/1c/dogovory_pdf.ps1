@@ -38,7 +38,8 @@ if ($engine -eq $null) {
 }
 
 # ---------- поиск показателей в тексте ----------
-$NUM = '(\d{1,3}(?:[  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)'
+# число: «1 500 000,00», «1500 000» (распознавание часто теряет пробел), «150000.00»
+$NUM = '(\d{1,4}(?:[  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)'
 $M2 = '(?:кв\.?\s*м\b\.?|кв\.?\s*м\.|м\s?2\b|м²|квадратн\w*\s+метр\w*)'
 $RUB = '(?:руб\w*\.?|₽|р\.)'
 $MONTH = '(\d{1,2}|январ[ья]|феврал[ья]|марта?|апрел[ья]|мая|май|июн[ья]|июл[ья]|августа?|сентябр[ья]|октябр[ья]|ноябр[ья]|декабр[ья])'
@@ -60,6 +61,43 @@ function ToDate([string]$d, [string]$m, [string]$y) {
     }
     if ($mm -lt 1 -or $mm -gt 12 -or [int]$d -lt 1 -or [int]$d -gt 31) { return '' }
     try { return (Get-Date -Year ([int]$y) -Month $mm -Day ([int]$d)).ToString('yyyy-MM-dd') } catch { return '' }
+}
+# сумма прописью: «(Сто пятьдесят тысяч)» -> 150000; 0, если слов-чисел нет
+$WORDS = [ordered]@{
+    'одиннадцат' = 11; 'двенадцат' = 12; 'тринадцат' = 13; 'четырнадцат' = 14; 'пятнадцат' = 15; 'шестнадцат' = 16
+    'семнадцат' = 17; 'восемнадцат' = 18; 'девятнадцат' = 19; 'двадцат' = 20; 'тридцат' = 30; 'сорок' = 40
+    'пятьдесят' = 50; 'шестьдесят' = 60; 'семьдесят' = 70; 'восемьдесят' = 80; 'девяност' = 90
+    'двест' = 200; 'трист' = 300; 'четырест' = 400; 'пятьсот' = 500; 'шестьсот' = 600; 'семьсот' = 700
+    'восемьсот' = 800; 'девятьсот' = 900; 'десят' = 10; 'четыре' = 4; 'шесть' = 6; 'семь' = 7; 'восемь' = 8
+    'девять' = 9; 'пять' = 5; 'один' = 1; 'одна' = 1; 'одно' = 1; 'два' = 2; 'две' = 2; 'три' = 3
+}
+function WordsToNum([string]$s) {
+    if ($s -match '(?i)цел\w*|десятых|сотых') { return 0 }  # дробные прописью («целых … десятых») не разбираем
+    $total = 0.0; $group = 0.0; $any = $false
+    foreach ($w in (($s.ToLower() -replace 'ё', 'е') -split '[^а-я]+')) {
+        if ($w -eq '') { continue }
+        if ($w -eq 'сто') { $group += 100; $any = $true; continue }
+        if ($w.StartsWith('тысяч')) { $total += [Math]::Max(1, $group) * 1000; $group = 0; $any = $true; continue }
+        if ($w.StartsWith('миллион')) { $total += [Math]::Max(1, $group) * 1000000; $group = 0; $any = $true; continue }
+        if ($w.StartsWith('миллиард')) { $total += [Math]::Max(1, $group) * 1000000000; $group = 0; $any = $true; continue }
+        if ($w.StartsWith('руб') -or $w.StartsWith('коп')) { break }
+        foreach ($k in $WORDS.Keys) { if ($w.StartsWith($k)) { $group += $WORDS[$k]; $any = $true; break } }
+    }
+    if (-not $any) { return 0 }
+    return $total + $group
+}
+# цифры, сверенные с суммой прописью в скобках сразу после них: при расхождении верим прописи
+# (в цифрах распознавание ошибается чаще: пропущенный пробел, «3» вместо «8»)
+function Checked([string]$flat, $m, [int]$grp) {
+    $g = $m.Groups[$grp]
+    $digits = ToNum $g.Value
+    $after = $flat.Substring($g.Index + $g.Length, [Math]::Min(260, $flat.Length - $g.Index - $g.Length))
+    $w = [regex]::Match($after, '^\s*(?:руб\w*\.?\s*)?\(([^)]{3,250})\)')
+    if ($w.Success) {
+        $words = WordsToNum $w.Groups[1].Value
+        if ($words -gt 0 -and ($digits -eq $null -or [Math]::Abs($words - [Math]::Floor($digits)) -gt 0.5)) { return @($words, 'по сумме прописью') }
+    }
+    return @($digits, '')
 }
 function Quote([string]$flat, $m) {
     $a = [Math]::Max(0, $m.Index - 60)
@@ -85,11 +123,17 @@ function Find([string]$text) {
         if ($best -eq $null) { $best = $m }
         if ($before -match 'аренд|передава|помещени') { $best = $m; break }
     }
-    if ($best -ne $null) { $r['Площадь'] = ToNum $best.Groups[1].Value; $r['ЦитатаПлощадь'] = Quote $flat $best }
+    if ($best -ne $null) { $r['Площадь'] = (Checked $flat $best 1)[0]; $r['ЦитатаПлощадь'] = Quote $flat $best }
 
     # ставка за 1 м²
     $m = [regex]::Match($flat, $NUM + '\s*(?:\([^)]{0,150}\)\s*)?' + $RUB + '\s*(?:\d{1,2}\s*коп\w*\.?\s*)?(?:\([^)]{0,80}\)\s*)?(?:за|/|в)\s*(?:1\s*|один\s+)?' + $M2, $opt)
-    if ($m.Success) { $r['Ставка'] = ToNum $m.Groups[1].Value; $r['ЦитатаСтавка'] = Quote $flat $m }
+    if ($m.Success) {
+        $r['Ставка'] = (Checked $flat $m 1)[0]
+        $r['ЦитатаСтавка'] = Quote $flat $m
+        # ставка за м² в год -> в месяц
+        $after = $flat.Substring($m.Index + $m.Length, [Math]::Min(40, $flat.Length - $m.Index - $m.Length)).ToLower()
+        if ($after -match '^\s*(?:\S+\s+){0,2}(?:в\s+год|год[ау]?\b|ежегодн)') { $r['Ставка'] = [Math]::Round($r['Ставка'] / 12, 2); $r['Проверить'] = 'ставка в договоре за год — пересчитана в месяц' }
+    }
 
     # арендная плата в месяц: не ставка за м², лучше рядом со словом «месяц»
     $best = $null
@@ -101,8 +145,12 @@ function Find([string]$text) {
         if ($near -match 'месяц|ежемесячн') { $best = $m; break }
     }
     if ($best -ne $null) {
-        $r['ВМесяц'] = ToNum $best.Groups[1].Value
+        $chk = Checked $flat $best 1
+        $r['ВМесяц'] = $chk[0]
         $r['ЦитатаВМесяц'] = Quote $flat $best
+        if ($chk[1] -ne '') { $r['Проверить'] = 'плата взята по сумме прописью (цифры распознаны иначе)' }
+        $near = $flat.Substring($best.Index, [Math]::Min($best.Length + 80, $flat.Length - $best.Index)).ToLower()
+        if ($near -match 'в\s+год|за\s+год|годов|ежегодн' -and $near -notmatch 'месяц|ежемесячн') { $r['ВМесяц'] = [Math]::Round($r['ВМесяц'] / 12, 2); $r['Проверить'] = 'плата в договоре за год — пересчитана в месяц' }
         $tail = $flat.Substring($best.Index, [Math]::Min(300, $flat.Length - $best.Index)).ToLower()
         if ($tail -match 'без\s+(?:учета\s+|учёта\s+)?ндс|ндс\s+не\s+облага|не\s+облага\w*\s+ндс') { $r['НДС'] = 'без НДС' }
         elseif ($tail -match 'в\s+том\s+числе\s+ндс|включая\s+ндс|с\s+учетом\s+ндс|с\s+учётом\s+ндс|с\s+ндс|т\.\s*ч\.\s*ндс') { $r['НДС'] = 'с НДС' }
@@ -111,13 +159,53 @@ function Find([string]$text) {
         if ($flat -match '(?i)ндс\s+не\s+облага|не\s+облага\w*\s+ндс|упрощенн\w*\s+систем') { $r['НДС'] = 'без НДС' }
     }
 
-    # срок аренды: «срок … по/до <дата>»
-    $m = [regex]::Match($flat, 'срок\w*.{0,200}?(?<![а-яё])(?:по|до)\s+' + $DATE, $opt)
-    if ($m.Success) { $r['СрокДо'] = ToDate $m.Groups[1].Value $m.Groups[2].Value $m.Groups[3].Value; $r['ЦитатаСрок'] = Quote $flat $m }
+    # срок аренды — по приоритету: «срок аренды/действия … по <дата>», «действует до <дата>», «с <дата> по <дата>»,
+    # «сроком на N месяцев» (от даты начала или договора); общий «срок … по <дата>» — последним (там бывают сроки оплаты)
+    $srok = $null
+    foreach ($pat in @(
+            '(срок\w*\s+(?:аренды|действия|договора)[^;]{0,200}?)(?<![а-яё])(?:по|до)\s+' + $DATE,
+            '(действ\w*[^;.]{0,60}?)(?<![а-яё])(?:по|до)\s+' + $DATE,
+            '((?<![а-яё])с\s+' + $DATE + '\s*(?:г\.?|года)?\s*)(?:по|до)\s+' + $DATE)) {
+        $m = [regex]::Match($flat, $pat, $opt)
+        if ($m.Success) { $srok = $m; break }
+    }
+    if ($srok -ne $null) {
+        $g = $srok.Groups
+        if ($g.Count -ge 8) {
+            $r['ДатаНачала'] = ToDate $g[2].Value $g[3].Value $g[4].Value
+            $r['СрокДо'] = ToDate $g[5].Value $g[6].Value $g[7].Value
+        } else { $r['СрокДо'] = ToDate $g[2].Value $g[3].Value $g[4].Value }
+        $r['ЦитатаСрок'] = Quote $flat $srok
+    }
+    if (-not $r['СрокДо']) {
+        $m = [regex]::Match($flat, 'сроком\s+на\s+(\d{1,3})\s*(?:\([^)]{0,40}\)\s*)?(?:календарн\w*\s+)?(месяц|год|лет)', $opt)
+        if ($m.Success) {
+            $n = [int]$m.Groups[1].Value
+            if ($m.Groups[2].Value.ToLower() -ne 'месяц') { $n = $n * 12 }
+            $r['СрокМесяцев'] = $n
+            $from = $r['ДатаНачала']; if (-not $from) { $from = $r['ДатаДоговора'] }
+            if ($from) { $r['СрокДо'] = ([datetime]::ParseExact($from, 'yyyy-MM-dd', $null)).AddMonths($n).AddDays(-1).ToString('yyyy-MM-dd') }
+            $r['ЦитатаСрок'] = Quote $flat $m
+        }
+    }
+    if (-not $r['СрокДо']) {
+        $m = [regex]::Match($flat, 'срок\w*.{0,200}?(?<![а-яё])(?:по|до)\s+' + $DATE, $opt)
+        if ($m.Success) { $r['СрокДо'] = ToDate $m.Groups[1].Value $m.Groups[2].Value $m.Groups[3].Value; $r['ЦитатаСрок'] = Quote $flat $m }
+    }
+    if ($flat -match '(?i)неопредел\w*\s+срок') { $r['Бессрочный'] = 1 }
+    if ($flat -match '(?i)пролонгир|автоматически\s+продл|считается\s+продл\w*|продлевается\s+на\s+(?:тот\s+же|такой\s+же|каждый|следующ|аналогичн|один|1)') { $r['Пролонгация'] = 1 }
 
     # индексация, %
     $m = [regex]::Match($flat, 'индексац\w*[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*%', $opt)
     if ($m.Success) { $r['Индексация'] = ToNum $m.Groups[1].Value; $r['ЦитатаИндексация'] = Quote $flat $m }
+
+    # плата против площадь × ставка
+    if ($r['Площадь'] -gt 0 -and $r['Ставка'] -gt 0 -and $r['ВМесяц'] -gt 0) {
+        $calc = $r['Площадь'] * $r['Ставка']
+        if ([Math]::Abs($calc - $r['ВМесяц']) -gt $r['ВМесяц'] * 0.05) {
+            $r['Проверить'] = 'плата ' + $r['ВМесяц'] + ' не равна площадь × ставка = ' + [Math]::Round($calc, 2)
+        }
+    }
 
     # адрес помещения
     $m = [regex]::Match($flat, 'по\s+адресу\s*:?\s*(.{10,160}?)(?:;|,\s*(?:общ|кадастр|именуем|для\s|этаж\w*\s+\d|пом\.?\s*\d)|\s\(далее|\.\s+\d+\.\d)', $opt)
