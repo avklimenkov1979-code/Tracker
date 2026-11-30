@@ -114,14 +114,28 @@ function Find([string]$text) {
     $m = [regex]::Match($head, $DATE, $opt)
     if ($m.Success) { $r['ДатаДоговора'] = ToDate $m.Groups[1].Value $m.Groups[2].Value $m.Groups[3].Value }
 
-    # площадь: сначала та, что рядом со словами «аренд», «передава», «помещени»
-    $best = $null
-    foreach ($m in [regex]::Matches($flat, 'площад\w*[^\d]{0,80}?' + $NUM + '\s*' + $M2, $opt)) {
-        $before = $flat.Substring([Math]::Max(0, $m.Index - 120), [Math]::Min(120, $m.Index)).ToLower()
-        if ($best -eq $null) { $best = $m }
-        if ($before -match 'аренд|передава|помещени') { $best = $m; break }
+    # площадь: все «… кв. м» в тексте, с оценкой по окружению: «общей площадью», «арендуем/передаваем помещени» — да;
+    # площадь здания, участка, «в том числе», «из них» — нет. Лучшую потом сверяем с платой и ставкой.
+    $areas = New-Object Collections.ArrayList
+    foreach ($m in [regex]::Matches($flat, $NUM + '\s*(?:\([^)]{0,80}\)\s*)?' + $M2, $opt)) {
+        $val = (Checked $flat $m 1)[0]
+        if ($val -eq $null -or $val -le 0 -or $val -gt 1000000) { continue }
+        $after = $flat.Substring($m.Index + $m.Length, [Math]::Min(40, $flat.Length - $m.Index - $m.Length)).ToLower()
+        # «500 руб. за 1 кв. м» — это ставка, «1 кв. м» — единица, не площадь
+        $bs = [Math]::Max(0, $m.Index - 160)
+        $before = $flat.Substring($bs, $m.Index - $bs).ToLower()
+        $near = $before.Substring([Math]::Max(0, $before.Length - 70))
+        if ($near -match '(?:за|/)\s*$' -or $val -eq 1 -or $near -match 'руб\w*\.?\s*(?:\d{1,2}\s*коп\w*\.?\s*)?(?:\([^)]*\)\s*)?(?:за|/)\s*$') { continue }
+        $score = 0
+        if ($near -match 'площад') { $score += 2 }
+        if ($near -match 'общ\w*\s+площад') { $score += 2 }
+        if ($before -match 'аренд|передава|переда\w+\s+в\s+аренд|помещени|нежил') { $score += 2 }
+        if ($near -match 'в\s+том\s+числе|в\s+т\.\s*ч\.|из\s+них|здани\w*\s+общ|земельн|участ|территор|этаж\w*\s+площад') { $score -= 3 }
+        [void]$areas.Add([pscustomobject]@{ M = $m; Val = $val; Score = $score; Index = $m.Index })
     }
-    if ($best -ne $null) { $r['Площадь'] = (Checked $flat $best 1)[0]; $r['ЦитатаПлощадь'] = Quote $flat $best }
+    $best = $null
+    foreach ($a in $areas) { if ($best -eq $null -or $a.Score -gt $best.Score) { $best = $a } }
+    if ($best -ne $null -and $best.Score -ge 2) { $r['Площадь'] = $best.Val; $r['ЦитатаПлощадь'] = Quote $flat $best.M }
 
     # ---- цены: все суммы в рублях с окружением, лучшая ставка за м² и лучшая плата за помещение ----
     # сумма: цифры, затем (необязательно) пропись в скобках, «руб.», копейки и снова пропись
@@ -221,6 +235,16 @@ function Find([string]$text) {
     $m = [regex]::Match($flat, '(?:индекс(?:ац|ир)\w*|увеличива\w*\s+(?:арендн\w*\s+)?плат\w*|повыш\w*\s+(?:арендн\w*\s+)?плат\w*)[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент)', $opt)
     if ($m.Success) { $r['Индексация'] = ToNum $m.Groups[1].Value; $r['ЦитатаИндексация'] = Quote $flat $m }
 
+    # площадь, которая лучше всего сходится с «плата ÷ ставка» (если в тексте несколько площадей)
+    if ($r['ВМесяц'] -gt 0 -and $r['Ставка'] -gt 0 -and $areas.Count -gt 0) {
+        $target = $r['ВМесяц'] / $r['Ставка']
+        $found = $false
+        foreach ($k in 1.0, 1.2, 1.22, (1 / 1.2), (1 / 1.22)) {
+            foreach ($a in $areas) {
+                if (-not $found -and [Math]::Abs($a.Val * $k - $target) -le $target * 0.02) { $r['Площадь'] = $a.Val; $r['ЦитатаПлощадь'] = Quote $flat $a.M; $found = $true }
+            }
+        }
+    }
     # плата против площадь × ставка
     if ($r['Площадь'] -gt 0 -and $r['Ставка'] -gt 0 -and $r['ВМесяц'] -gt 0) {
         $calc = $r['Площадь'] * $r['Ставка']
