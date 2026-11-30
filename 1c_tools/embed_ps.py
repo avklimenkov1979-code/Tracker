@@ -13,7 +13,17 @@ END = "// <<< СКРИПТ РАСПОЗНАВАНИЯ"
 
 
 def main() -> int:
-    lines = PS.read_text(encoding="utf-8").splitlines()
+    cs = (ROOT / "production" / "1c" / "ocr_prep.cs").read_text(encoding="utf-8").replace("\r\n", "\n").rstrip("\n")
+    if "\n'@" in cs:
+        raise SystemExit("ocr_prep.cs: строка, начинающаяся с '@, ломает here-string PowerShell")
+    lines = []
+    for line in PS.read_text(encoding="utf-8").splitlines():
+        if line.strip() == "# @@OCR_PREP_CS@@":
+            lines.append("$OcrPrepSource = @'")
+            lines.extend(cs.split("\n"))
+            lines.append("'@")
+        else:
+            lines.append(line)
     body = ["&НаСервере", "Функция ТекстСкриптаРаспознавания()", "", "\tСтроки = Новый Массив;"]
     for line in lines:
         body.append('\tСтроки.Добавить("' + line.replace('"', '""') + '");')

@@ -647,6 +647,47 @@ function FixOcrDigits([string]$t) {
         })
 }
 
+# ---------- подготовка изображения (production/1c/ocr_prep.cs): фон, контраст, перекос, резкость, чёрно-белый вариант ----------
+# @@OCR_PREP_CS@@
+$script:prep = $false
+try {
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -TypeDefinition $OcrPrepSource -ReferencedAssemblies System.Drawing -Language CSharp
+    $script:prep = $true
+} catch { Log ('Улучшение изображения недоступно, распознаю как есть: ' + $_.Exception.Message) }
+$script:variants = @{ 'улучшенный' = 0; 'чёрно-белый' = 0; 'исходный' = 0 }
+$script:prepInfo = ''
+
+# качество текста: нормальные русские слова против мусора (смесь букв и цифр, латиница внутри слова, странные знаки)
+function TextGood([string]$t) { return ([regex]::Matches($t, '(?<![\wА-Яа-яЁё])[А-Яа-яЁё]*[аеёиоуыэюяАЕЁИОУЫЭЮЯ][А-Яа-яЁё]+(?![\wА-Яа-яЁё])')).Count }
+function TextBad([string]$t) {
+    $mixed = ([regex]::Matches($t, '(?=[\wА-Яа-яЁё]*[А-Яа-яЁё])(?=[\wА-Яа-яЁё]*[A-Za-z])[\wА-Яа-яЁё]{2,}')).Count
+    $junk = ([regex]::Matches($t, '[^\w\sА-Яа-яЁё.,;:!?()«»„“”‘’"''№%/\\\-–—+=*<>\[\]§@&#$°²³×·…]')).Count
+    return $mixed + $junk
+}
+function TextScore([string]$t) { return (TextGood $t) + 0.5 * ([regex]::Matches($t, '\d+')).Count - 2 * (TextBad $t) }
+function TextQuality([string]$t) { $g = TextGood $t; $b = TextBad $t; return $g / [Math]::Max(1, $g + $b) }
+
+function OcrSoftware($ras) {
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+    $sb = New-Object Text.StringBuilder
+    foreach ($line in $ocr.Lines) { [void]$sb.AppendLine($line.Text) }
+    return $sb.ToString()
+}
+function OcrBytes([byte[]]$png) {
+    $ms = New-Object IO.MemoryStream(, $png)
+    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+    try { return OcrSoftware $ras } finally { $ms.Dispose() }
+}
+function StreamBytes($stream) {
+    $in = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream.GetInputStreamAt([uint64]0))
+    $ms = New-Object IO.MemoryStream
+    $in.CopyTo($ms)
+    return , $ms.ToArray()
+}
+
 # ---------- распознавание страниц: половинками страницы — крупнее шрифт, точнее цифры ----------
 $maxDim = 2600
 try { $maxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension } catch { }
@@ -659,14 +700,33 @@ function OcrRegion($page, [double]$y, [double]$h, [bool]$useRect) {
     $opt.DestinationHeight = [uint32][Math]::Floor($h * $scale)
     $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
     AwaitAction ($page.RenderToStreamAsync($stream, $opt))
-    $stream.Seek([uint64]0)
-    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-    $sb = New-Object Text.StringBuilder
-    foreach ($line in $ocr.Lines) { [void]$sb.AppendLine($line.Text) }
-    $stream.Dispose()
-    return $sb.ToString()
+    try {
+        if ($script:prep) {
+            try {
+                # сначала улучшенное изображение; если текст «грязный» — ещё чёрно-белое и исходное, берётся лучшее
+                $vars = [OcrPrep]::Prepare((StreamBytes $stream))
+                $script:prepInfo = [OcrPrep]::LastInfo
+                $best = OcrBytes $vars[0]; $bestScore = TextScore $best; $name = 'улучшенный'
+                if ((TextQuality $best) -lt 0.97) {
+                    $t = OcrBytes $vars[1]; $sc = TextScore $t
+                    if ($sc -gt $bestScore) { $best = $t; $bestScore = $sc; $name = 'чёрно-белый' }
+                    if ((TextQuality $best) -lt 0.85) {
+                        $stream.Seek([uint64]0)
+                        $t = OcrSoftware $stream; $sc = TextScore $t
+                        if ($sc -gt $bestScore) { $best = $t; $bestScore = $sc; $name = 'исходный' }
+                    }
+                }
+                $script:variants[$name]++
+                return $best
+            } catch {
+                Log ('Улучшение изображения не сработало, дальше распознаю как есть: ' + $_.Exception.Message)
+                $script:prep = $false
+            }
+        }
+        $stream.Seek([uint64]0)
+        $script:variants['исходный']++
+        return OcrSoftware $stream
+    } finally { $stream.Dispose() }
 }
 $script:halves = $true
 
@@ -680,8 +740,11 @@ foreach ($pdf in Get-ChildItem -LiteralPath $Dir -Filter '*.pdf') {
         $text = ''
         $source = ''
         try { $text = PdfText $pdf.FullName } catch { $text = '' }
-        if ((Cyrillic $text) -ge 300) { $source = 'текст PDF' }
+        $layer = $text
+        # текстовый слой берём, только если он нормальный (бывает «мусорный» слой от сканера с плохим распознаванием)
+        if ((Cyrillic $text) -ge 300 -and (TextQuality $text) -ge 0.8) { $source = 'текст PDF' }
         else {
+            foreach ($k in @($script:variants.Keys)) { $script:variants[$k] = 0 }
             # 2) скан — распознавание
             if ($engine -eq $null) { throw $noOcr }
             $sb = New-Object System.Text.StringBuilder
@@ -705,11 +768,18 @@ foreach ($pdf in Get-ChildItem -LiteralPath $Dir -Filter '*.pdf') {
             }
             $text = FixOcrDigits $sb.ToString()
             $source = 'распознавание скана'
+            if ($script:prep -or $script:variants['улучшенный'] + $script:variants['чёрно-белый'] -gt 0) {
+                $parts = @(); foreach ($k in 'улучшенный', 'чёрно-белый', 'исходный') { if ($script:variants[$k] -gt 0) { $parts += ($k + ' ' + $script:variants[$k]) } }
+                $res['Предобработка'] = $script:prepInfo + '; лучший вариант по частям страниц: ' + ($parts -join ', ')
+            }
+            if ((Cyrillic $layer) -ge 300 -and (TextScore $layer) -gt (TextScore $text)) { $text = $layer; $source = 'текст PDF (лучше распознавания)' }
         }
         [IO.File]::WriteAllText($pdf.FullName + '.txt', $text, [Text.Encoding]::UTF8)
-        $cut = $res['Обрезано']
+        $cut = $res['Обрезано']; $prepNote = $res['Предобработка']
         $res = Find $text
         if ($cut) { $res['Обрезано'] = $cut }
+        if ($prepNote) { $res['Предобработка'] = $prepNote }
+        $res['Качество'] = [Math]::Round((TextQuality $text) * 100)
         $res['Источник'] = $source
         $res['Страниц'] = [int]$doc.PageCount
         $res['Символов'] = $text.Length
