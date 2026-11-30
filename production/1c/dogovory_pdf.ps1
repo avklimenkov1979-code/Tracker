@@ -114,9 +114,113 @@ function Normalize([string]$t) {
     $t = [regex]::Replace($t, '(\d)-(\d{2})(?=\s*(?:\(|руб|р\.|₽))', '$1,$2')
     return $t
 }
+# ---------- таблица спецификации: строки « | »-ячеек после шапки «наименование / кол-во / цена / сумма / срок» ----------
+$HDR = [ordered]@{
+    'Name' = 'наимен|товар|продукц|номенкл|издели|материал|предмет'
+    'Qty' = 'кол-?во|колич|кол\.'
+    'Unit' = 'ед\.?\s*изм|ед\.|единиц'
+    'Price' = 'цена|стоимость\s+(?:за\s+)?ед'
+    'Sum' = 'сумм|стоимост'
+    'Term' = 'срок|дата\s+(?:постав|отгруз)|период|график'
+}
+function Fmt([double]$v) { return $v.ToString('#,0.##', [Globalization.CultureInfo]::GetCultureInfo('ru-RU')) }
+function HdrKeys([string]$ln) { $k = 0; foreach ($p in $HDR.Values) { if ($ln -match $p) { $k++ } }; return $k }
+function CellNumber([string]$c) {
+    $t = ($c -replace '(?i)(руб\w*\.?|р\.|₽)', '').Trim()
+    if ($t -match '^\d{1,3}(?:[  ]\d{3})+(?:[.,]\d{1,4})?$' -or $t -match '^\d+(?:[.,]\d{1,4})?$') { return ToNum $t }
+    return $null
+}
+function CellTerm([string]$c) {
+    $m = [regex]::Match($c, $DATE, 'IgnoreCase')
+    if ($m.Success) { $d = ToDate $m.Groups[1].Value $m.Groups[2].Value $m.Groups[3].Value; if ($d) { return @{ Text = $c.Trim(); Date = $d; Days = 0; Type = '' } } }
+    $m = [regex]::Match($c, '(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?(рабоч\w*|раб\.?|р\.|календарн\w*|кал\.?|к\.)?\s*(дн\w*|день|д\.|недел\w*|месяц\w*|мес\.)', 'IgnoreCase')
+    if ($m.Success) {
+        $n = [int]$m.Groups[1].Value; $u = $m.Groups[3].Value.ToLower(); $tp = 'календарных'
+        if ($u.StartsWith('недел')) { $n = $n * 7 } elseif ($u.StartsWith('мес')) { $n = $n * 30 } elseif ($m.Groups[2].Value.ToLower().StartsWith('р')) { $tp = 'рабочих' }
+        return @{ Text = $c.Trim(); Date = ''; Days = $n; Type = $tp }
+    }
+    return $null
+}
+function SpecItems([string]$text) {
+    $res = New-Object Collections.ArrayList
+    $lines = @($text -split "\r?\n")
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $ln = $lines[$i].ToLower()
+        if ($ln.IndexOf(' | ') -lt 0) { continue }
+        if ((HdrKeys $ln) -ge 3 -and $ln -match $HDR['Name']) { $start = $i + 1; break }
+        # шапка в две строки
+        if ((HdrKeys $ln) -ge 2 -and $i + 1 -lt $lines.Count) {
+            $ln2 = $ln + ' ' + $lines[$i + 1].ToLower()
+            if ((HdrKeys $ln2) -ge 3 -and $ln2 -match $HDR['Name']) { $start = $i + 2; break }
+        }
+    }
+    if ($start -lt 0) { return , $res }
+    $miss = 0
+    for ($j = $start; $j -lt $lines.Count; $j++) {
+        $line = $lines[$j].Trim()
+        if ($line -eq '') { continue }
+        if ($line -match '^(?i)(итого|всего|сумма\s+ндс|в\s+т\.?\s*ч|ндс\s*\(|без\s+ндс)') { break }
+        $cells = @($line -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        # соседние числовые ячейки, склеенные в одну («1 500,00 180 000,00») — разделяем
+        $exp = New-Object Collections.ArrayList
+        foreach ($cl in $cells) {
+            if ($cl -match '^[\d\s\u00a0.,]+$') {
+                $parts = [regex]::Matches($cl, '\d{1,3}(?:[ \u00a0]\d{3})*(?:[.,]\d{1,4})?|\d+(?:[.,]\d{1,4})?')
+                if ($parts.Count -gt 1) { foreach ($x in $parts) { [void]$exp.Add($x.Value) }; continue }
+            }
+            [void]$exp.Add($cl)
+        }
+        $cells = @($exp)
+        if ($cells.Count -lt 2) {
+            # продолжение наименования предыдущей позиции на следующей строке
+            if ($res.Count -gt 0 -and $cells.Count -eq 1 -and $cells[0] -match '[А-Яа-яЁё]{3,}' -and $cells[0] -notmatch '^\s*\d') { $res[$res.Count - 1].Name += ' ' + $cells[0]; continue }
+            $miss++
+            if ($miss -gt 2) { break }
+            continue
+        }
+        $miss = 0
+        $name = ''; $unit = ''; $term = $null; $nums = New-Object Collections.ArrayList
+        for ($c = 0; $c -lt $cells.Count; $c++) {
+            $cell = $cells[$c]
+            if ($c -eq 0 -and $cell -match '^\d{1,3}\.?$' -and $cells.Count -ge 3) { continue }   # № п/п
+            if ($cell -match '^%|\d\s*%$') { continue }                                          # ставка НДС
+            $tt = CellTerm $cell
+            if ($tt -ne $null -and $cell -notmatch '^\d+(?:[.,]\d+)?$') { $term = $tt; continue }
+            $v = CellNumber $cell
+            if ($v -ne $null) { [void]$nums.Add([double]$v); continue }
+            if ($cell -match '^(?i)(шт|штук\w*|кг|т|тн|тонн\w*|м|м2|м²|м3|м³|кв\.?\s*м|пог\.?\s*м|п\.?\s*м|компл\w*|к-т|упак\w*|уп|л|рул\w*|лист\w*|ед)\.?$') { $unit = $cell; continue }
+            if ($cell -match '[А-Яа-яЁёA-Za-z]{2,}') { $name = ($name + ' ' + $cell).Trim() }
+        }
+        if ($nums.Count -eq 0 -and $name -ne '' -and $res.Count -gt 0 -and $term -eq $null) { $res[$res.Count - 1].Name += ' ' + $name; continue }
+        if ($nums.Count -eq 0) { continue }
+        $qty = $null; $price = $null; $sum = $null
+        # количество × цена = сумма: тройка чисел по порядку столбцов
+        for ($a = 0; $a -lt $nums.Count -and $sum -eq $null; $a++) {
+            for ($b = $a + 1; $b -lt $nums.Count -and $sum -eq $null; $b++) {
+                for ($d = $b + 1; $d -lt $nums.Count -and $sum -eq $null; $d++) {
+                    if ([Math]::Abs($nums[$a] * $nums[$b] - $nums[$d]) -le [Math]::Max(0.02 * $nums[$d], 1)) { $qty = $nums[$a]; $price = $nums[$b]; $sum = $nums[$d] }
+                }
+            }
+        }
+        if ($sum -eq $null) {
+            if ($nums.Count -ge 3) { $qty = $nums[0]; $price = $nums[1]; $sum = $nums[$nums.Count - 1] }
+            elseif ($nums.Count -eq 2) { $qty = $nums[0]; $sum = $nums[1] }
+            else { $qty = $nums[0] }
+        }
+        [void]$res.Add([pscustomobject]@{
+                Name = $name; Qty = $qty; Unit = $unit; Price = $price; Sum = $sum
+                Term = $(if ($term) { $term.Text } else { '' }); TermDate = $(if ($term) { $term.Date } else { '' })
+                TermDays = $(if ($term) { $term.Days } else { 0 }); TermType = $(if ($term) { $term.Type } else { '' })
+            })
+        if ($res.Count -ge 60) { break }
+    }
+    return , $res
+}
 function Find([string]$text) {
     $r = [ordered]@{}
-    $flat = Normalize $text
+    # для поиска показателей — сплошной текст (границы ячеек « | » нужны только разбору таблицы позиций)
+    $flat = Normalize ($text -replace ' \| ', ' ')
     $opt = [Text.RegularExpressions.RegexOptions]::IgnoreCase
 
     # номер и дата договора
@@ -415,6 +519,32 @@ function Find([string]$text) {
         $tail = $flat.Substring([Math]::Max(0, $bestSum.M.Index - 40), [Math]::Min($bestSum.M.Length + 160, $flat.Length - [Math]::Max(0, $bestSum.M.Index - 40))).ToLower()
         if ($tail -match 'в\s*т(?:ом)?\.?\s*ч(?:исле)?\.?\s*ндс|включая\s+ндс|с\s+ндс|с\s+учет\w*\s+ндс|с\s+учёт\w*\s+ндс|всего\s+с') { $r['СуммаСНДС'] = 1 }
     }
+    # ---- ТАБЛИЦА СПЕЦИФИКАЦИИ: позиции по строкам и столбцам ----
+    $items = SpecItems $text
+    if ($items.Count -gt 0) {
+        $lines = @(); $sumRows = 0.0; $maxDate = ''; $maxDays = 0; $daysType = ''; $n = 0
+        foreach ($it in $items) {
+            $n++
+            $line = '' + $n + ') ' + $(if ($it.Name) { $it.Name } else { 'без наименования' })
+            if ($it.Qty -ne $null) { $line += ' — ' + (Fmt $it.Qty) + $(if ($it.Unit) { ' ' + $it.Unit } else { '' }) }
+            if ($it.Price -ne $null) { $line += ' × ' + (Fmt $it.Price) }
+            if ($it.Sum -ne $null) { $line += ' = ' + (Fmt $it.Sum); $sumRows += $it.Sum }
+            if ($it.Term) { $line += '; срок: ' + $it.Term }
+            $lines += $line
+            if ($it.TermDate -and ($maxDate -eq '' -or $it.TermDate -gt $maxDate)) { $maxDate = $it.TermDate }
+            if ($it.TermDays -gt $maxDays) { $maxDays = $it.TermDays; $daysType = $it.TermType }
+        }
+        $r['Позиции'] = ($lines -join "`n")
+        $r['ПозицийНайдено'] = $items.Count
+        $r['СуммаПозиций'] = [Math]::Round($sumRows, 2)
+        if (-not $r.Contains('СуммаСпецификации') -and $sumRows -gt 0) {
+            $r['СуммаСпецификации'] = [Math]::Round($sumRows, 2); $r['ЦитатаСумма'] = 'сумма строк таблицы (' + $items.Count + ' поз.)'
+        }
+        if (-not $r.Contains('СрокПоставкиДо') -and -not $r.Contains('СрокДней')) {
+            if ($maxDate) { $r['СрокПоставкиДо'] = $maxDate; $r['ЦитатаСрокПоставки'] = 'из столбца «срок» таблицы — самый поздний' }
+            elseif ($maxDays -gt 0) { $r['СрокДней'] = $maxDays; $r['ТипДней'] = $daysType; $r['ЦитатаСрокПоставки'] = 'из столбца «срок» таблицы — самый долгий' }
+        }
+    }
     # начало текста — для проверки, что распознано
     $r['НачалоТекста'] = $flat.Substring(0, [Math]::Min(300, $flat.Length))
     $m = [regex]::Match($flat, '(?:предоплат|авансов\w*\s+платеж|аванс)\w*[^%]{0,100}?(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?%', $opt)
@@ -555,6 +685,14 @@ function PageFonts($objs, [string]$page) {
     return $fonts
 }
 $TOK = [regex]'\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>|\[|\]|/[^\s/\[\]()<>]+|-?\d*\.?\d+|[A-Za-z''"*]+'
+# матрицы PDF [a b c d e f]: точка (x, y) -> (x, y) × M
+function MatMul($m, $n) {
+    return @(($m[0] * $n[0] + $m[1] * $n[2]), ($m[0] * $n[1] + $m[1] * $n[3]),
+        ($m[2] * $n[0] + $m[3] * $n[2]), ($m[2] * $n[1] + $m[3] * $n[3]),
+        ($m[4] * $n[0] + $m[5] * $n[2] + $n[4]), ($m[4] * $n[1] + $m[5] * $n[3] + $n[5]))
+}
+# Текст страницы по координатам: каждый кусок текста получает положение на странице, потом куски раскладываются
+# по строкам (по высоте) и внутри строки слева направо; большой промежуток — граница ячейки таблицы « | ».
 function PageText($objs, [string]$page) {
     $fonts = PageFonts $objs $page
     $m = [regex]::Match($page, '/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)')
@@ -563,11 +701,28 @@ function PageText($objs, [string]$page) {
     foreach ($r in [regex]::Matches($m.Groups[1].Value, '(\d+)\s+\d+\s+R')) {
         $o = $objs[[int]$r.Groups[1].Value]; if ($o -ne $null) { [void]$content.Append((StreamData $o)); [void]$content.Append("`n") }
     }
-    $out = New-Object Text.StringBuilder
-    $font = $null
+    $items = New-Object Collections.ArrayList
+    $font = $null; $fs = 10.0; $lead = 0.0
+    $ident = @(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    $ctm = $ident; $gs = New-Object Collections.ArrayList
+    $tm = $ident; $tlm = $ident
+    $script:sp = $false
     $stack = New-Object Collections.ArrayList
-    foreach ($tm in $TOK.Matches($content.ToString())) {
-        $t = $tm.Value
+    # показать строку: положение начала и конца (ширина — оценка 0,5 размера шрифта на знак), сдвиг текстовой матрицы
+    $show = {
+        param([string]$raw)
+        $txt = DecodeStr $raw $font
+        if ([string]::IsNullOrEmpty($txt)) { return }
+        $p0 = MatMul $tm $ctm
+        $w = $txt.Length * 0.5 * $fs
+        $script:tmNext = MatMul @(1.0, 0.0, 0.0, 1.0, $w, 0.0) $tm
+        $p1 = MatMul $script:tmNext $ctm
+        $size = [Math]::Max(1.0, $fs * [Math]::Sqrt($p0[2] * $p0[2] + $p0[3] * $p0[3]))
+        [void]$items.Add([pscustomobject]@{ X = [Math]::Min($p0[4], $p1[4]); X2 = [Math]::Max($p0[4], $p1[4]); Y = - $p0[5]; S = $size; T = $txt; Sp = $script:sp })
+        $script:sp = $false
+    }
+    foreach ($tk in $TOK.Matches($content.ToString())) {
+        $t = $tk.Value
         $c0 = $t[0]
         if ($c0 -eq '(') { [void]$stack.Add(@('s', (Unescape $t.Substring(1, $t.Length - 2)))) }
         elseif ($c0 -eq '<') {
@@ -587,25 +742,46 @@ function PageText($objs, [string]$page) {
         elseif ($c0 -eq '/') { [void]$stack.Add(@('n', $t.Substring(1))) }
         elseif ($t -match '^-?\d*\.?\d+$') { [void]$stack.Add(@('d', [double]::Parse($t, [Globalization.CultureInfo]::InvariantCulture))) }
         else {
+            $nums = @(); foreach ($x in $stack) { if ($x[0] -eq 'd') { $nums += $x[1] } }
+            $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }
             switch -CaseSensitive ($t) {
-                'Tf' { foreach ($x in $stack) { if ($x[0] -eq 'n') { $font = $fonts[$x[1]] } } }
-                'Tj' { $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }
-                "'" { [void]$out.Append("`n"); $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }
-                '"' { [void]$out.Append("`n"); $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }
+                'q' { [void]$gs.Add($ctm) }
+                'Q' { if ($gs.Count -gt 0) { $ctm = $gs[$gs.Count - 1]; $gs.RemoveAt($gs.Count - 1) } }
+                'cm' { if ($nums.Count -ge 6) { $ctm = MatMul @($nums[-6], $nums[-5], $nums[-4], $nums[-3], $nums[-2], $nums[-1]) $ctm } }
+                'BT' { $tm = $ident; $tlm = $ident; $script:sp = $true }
+                'Tf' { foreach ($x in $stack) { if ($x[0] -eq 'n') { $font = $fonts[$x[1]] } }; if ($nums.Count -ge 1) { $fs = [Math]::Abs($nums[-1]) } }
+                'TL' { if ($nums.Count -ge 1) { $lead = $nums[-1] } }
+                'Tm' { if ($nums.Count -ge 6) { $tm = @($nums[-6], $nums[-5], $nums[-4], $nums[-3], $nums[-2], $nums[-1]); $tlm = $tm; $script:sp = $true } }
+                { $_ -eq 'Td' -or $_ -eq 'TD' } {
+                    if ($nums.Count -ge 2) {
+                        $tlm = MatMul @(1.0, 0.0, 0.0, 1.0, $nums[-2], $nums[-1]) $tlm; $tm = $tlm
+                        if ($t -ceq 'TD') { $lead = - $nums[-1] }
+                    }
+                    $script:sp = $true
+                }
+                'T*' { $tlm = MatMul @(1.0, 0.0, 0.0, 1.0, 0.0, (- $lead)) $tlm; $tm = $tlm; $script:sp = $true }
+                'Tj' { if ($last -ne $null) { & $show $last; if ($script:tmNext) { $tm = $script:tmNext; $script:tmNext = $null } } }
+                { $_ -eq "'" -or $_ -eq '"' } {
+                    $tlm = MatMul @(1.0, 0.0, 0.0, 1.0, 0.0, (- $lead)) $tlm; $tm = $tlm; $script:sp = $true
+                    if ($last -ne $null) { & $show $last; if ($script:tmNext) { $tm = $script:tmNext; $script:tmNext = $null } }
+                }
                 'TJ' {
                     $arr = $null; foreach ($x in $stack) { if ($x[0] -eq 'a') { $arr = $x[1] } }
-                    if ($arr -ne $null) { foreach ($x in $arr) { if ($x[0] -eq 's') { [void]$out.Append((DecodeStr $x[1] $font)) } elseif ($x[0] -eq 'd' -and $x[1] -lt -180) { [void]$out.Append(' ') } } }
+                    if ($arr -ne $null) {
+                        foreach ($x in $arr) {
+                            if ($x[0] -eq 's') { & $show $x[1]; if ($script:tmNext) { $tm = $script:tmNext; $script:tmNext = $null } }
+                            elseif ($x[0] -eq 'd') {
+                                $tm = MatMul @(1.0, 0.0, 0.0, 1.0, (- $x[1] / 1000.0 * $fs), 0.0) $tm
+                                if ($x[1] -lt -180) { $script:sp = $true }
+                            }
+                        }
+                    }
                 }
-                { $_ -eq 'Td' -or $_ -eq 'TD' } {
-                    $nums = @(); foreach ($x in $stack) { if ($x[0] -eq 'd') { $nums += $x[1] } }
-                    if ($nums.Count -ge 2 -and [Math]::Abs($nums[$nums.Count - 1]) -gt 0.5) { [void]$out.Append("`n") } else { [void]$out.Append(' ') }
-                }
-                { $_ -eq 'T*' -or $_ -eq 'Tm' -or $_ -eq 'ET' } { [void]$out.Append("`n") }
             }
             $stack.Clear()
         }
     }
-    return $out.ToString()
+    return Layout $items 1.2
 }
 function PdfText([string]$path) {
     $raw = $L1.GetString([IO.File]::ReadAllBytes($path))
@@ -647,6 +823,78 @@ function FixOcrDigits([string]$t) {
         })
 }
 
+# ---------- раскладка кусков текста по строкам и ячейкам ----------
+# элемент: X — левый край, X2 — правый, Y — сверху вниз, S — размер шрифта (высота), T — текст, Sp — перед ним был пробел/перевод строки.
+# Строка — элементы с близким Y; внутри строки — слева направо; промежуток больше cellGap × размер — граница ячейки « | ».
+function Layout($items, [double]$cellGap) {
+    if ($items.Count -eq 0) { return '' }
+    $rows = New-Object Collections.ArrayList
+    $cur = $null
+    foreach ($it in @($items | Sort-Object Y, X)) {
+        if ($cur -ne $null -and [Math]::Abs($it.Y - $cur.Y) -le [Math]::Max(1.5, 0.45 * [Math]::Max($it.S, $cur.S))) { [void]$cur.Items.Add($it) }
+        else {
+            $cur = [pscustomobject]@{ Y = $it.Y; S = $it.S; Items = (New-Object Collections.ArrayList) }
+            [void]$cur.Items.Add($it); [void]$rows.Add($cur)
+        }
+    }
+    $sb = New-Object Text.StringBuilder
+    foreach ($row in $rows) {
+        $prev = $null
+        foreach ($it in @($row.Items | Sort-Object X)) {
+            if ($prev -ne $null) {
+                $gap = $it.X - $prev.X2
+                $size = [Math]::Max($it.S, $prev.S)
+                if ($gap -gt $cellGap * $size) { [void]$sb.Append(' | ') }
+                elseif (($it.Sp -or $gap -gt 0.3 * $size) -and -not $prev.T.EndsWith(' ') -and -not $it.T.StartsWith(' ')) { [void]$sb.Append(' ') }
+            }
+            [void]$sb.Append($it.T)
+            $prev = $it
+        }
+        [void]$sb.AppendLine()
+    }
+    return $sb.ToString()
+}
+
+# ---------- документ Word (.docx): абзацы и таблицы (ячейки через « | ») ----------
+function DocxPara($p, $ns) {
+    $t = New-Object Text.StringBuilder
+    foreach ($n in $p.SelectNodes('.//w:t|.//w:tab|.//w:br', $ns)) { if ($n.LocalName -eq 't') { [void]$t.Append($n.InnerText) } else { [void]$t.Append(' ') } }
+    return $t.ToString()
+}
+function DocxBlock($node, $ns, $sb) {
+    foreach ($ch in $node.ChildNodes) {
+        if ($ch.LocalName -eq 'p') { [void]$sb.AppendLine((DocxPara $ch $ns)) }
+        elseif ($ch.LocalName -eq 'tbl') {
+            foreach ($tr in $ch.SelectNodes('w:tr', $ns)) {
+                $cells = @()
+                foreach ($tc in $tr.SelectNodes('w:tc', $ns)) {
+                    $parts = @(); foreach ($p in $tc.SelectNodes('.//w:p', $ns)) { $x = (DocxPara $p $ns).Trim(); if ($x) { $parts += $x } }
+                    $cells += (($parts -join ' ') -replace '\|', '/')
+                }
+                [void]$sb.AppendLine(($cells -join ' | '))
+            }
+        }
+        elseif ($ch.LocalName -eq 'sdt') { $c = $ch.SelectSingleNode('w:sdtContent', $ns); if ($c -ne $null) { DocxBlock $c $ns $sb } }
+    }
+}
+function DocxText([string]$path) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($path)
+    try {
+        $e = $zip.GetEntry('word/document.xml')
+        if ($e -eq $null) { return '' }
+        $sr = New-Object IO.StreamReader($e.Open(), [Text.Encoding]::UTF8)
+        $xml = $sr.ReadToEnd(); $sr.Close()
+    } finally { $zip.Dispose() }
+    $doc = New-Object Xml.XmlDocument
+    $doc.LoadXml($xml)
+    $ns = New-Object Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main')
+    $sb = New-Object Text.StringBuilder
+    DocxBlock ($doc.SelectSingleNode('//w:body', $ns)) $ns $sb
+    return $sb.ToString()
+}
+
 # ---------- подготовка изображения (production/1c/ocr_prep.cs): фон, контраст, перекос, резкость, чёрно-белый вариант ----------
 # @@OCR_PREP_CS@@
 $script:prep = $false
@@ -662,7 +910,7 @@ $script:prepInfo = ''
 function TextGood([string]$t) { return ([regex]::Matches($t, '(?<![\wА-Яа-яЁё])[А-Яа-яЁё]*[аеёиоуыэюяАЕЁИОУЫЭЮЯ][А-Яа-яЁё]+(?![\wА-Яа-яЁё])')).Count }
 function TextBad([string]$t) {
     $mixed = ([regex]::Matches($t, '(?=[\wА-Яа-яЁё]*[А-Яа-яЁё])(?=[\wА-Яа-яЁё]*[A-Za-z])[\wА-Яа-яЁё]{2,}')).Count
-    $junk = ([regex]::Matches($t, '[^\w\sА-Яа-яЁё.,;:!?()«»„“”‘’"''№%/\\\-–—+=*<>\[\]§@&#$°²³×·…]')).Count
+    $junk = ([regex]::Matches($t, '[^\w\sА-Яа-яЁё.,;:!?()«»„“”‘’"''№%/\\\-–—+=*<>\[\]§@&#$°²³×·…|]')).Count
     return $mixed + $junk
 }
 function TextScore([string]$t) { return (TextGood $t) + 0.5 * ([regex]::Matches($t, '\d+')).Count - 2 * (TextBad $t) }
@@ -672,9 +920,15 @@ function OcrSoftware($ras) {
     $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
     $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-    $sb = New-Object Text.StringBuilder
-    foreach ($line in $ocr.Lines) { [void]$sb.AppendLine($line.Text) }
-    return $sb.ToString()
+    # слова с положением: строки и ячейки таблиц собираются по координатам, а не в порядке, в каком их выдало распознавание
+    $items = New-Object Collections.ArrayList
+    foreach ($line in $ocr.Lines) {
+        foreach ($w in $line.Words) {
+            $b = $w.BoundingRect
+            [void]$items.Add([pscustomobject]@{ X = $b.X; X2 = $b.X + $b.Width; Y = $b.Y + $b.Height / 2; S = [Math]::Max(4.0, $b.Height); T = $w.Text; Sp = $true })
+        }
+    }
+    return Layout $items 1.5
 }
 function OcrBytes([byte[]]$png) {
     $ms = New-Object IO.MemoryStream(, $png)
@@ -691,6 +945,31 @@ function StreamBytes($stream) {
 # ---------- распознавание страниц: половинками страницы — крупнее шрифт, точнее цифры ----------
 $maxDim = 2600
 try { $maxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension } catch { }
+# лучший текст по изображению: улучшенное; если текст «грязный» — ещё чёрно-белое и исходное
+function OcrBest([byte[]]$png) {
+    if ($script:prep) {
+        try {
+            $vars = [OcrPrep]::Prepare($png)
+            $script:prepInfo = [OcrPrep]::LastInfo
+            $best = OcrBytes $vars[0]; $bestScore = TextScore $best; $name = 'улучшенный'
+            if ((TextQuality $best) -lt 0.97) {
+                $t = OcrBytes $vars[1]; $sc = TextScore $t
+                if ($sc -gt $bestScore) { $best = $t; $bestScore = $sc; $name = 'чёрно-белый' }
+                if ((TextQuality $best) -lt 0.85) {
+                    $t = OcrBytes $png; $sc = TextScore $t
+                    if ($sc -gt $bestScore) { $best = $t; $bestScore = $sc; $name = 'исходный' }
+                }
+            }
+            $script:variants[$name]++
+            return $best
+        } catch {
+            Log ('Улучшение изображения не сработало, дальше распознаю как есть: ' + $_.Exception.Message)
+            $script:prep = $false
+        }
+    }
+    $script:variants['исходный']++
+    return OcrBytes $png
+}
 function OcrRegion($page, [double]$y, [double]$h, [bool]$useRect) {
     $W = [Math]::Min(2400.0, $maxDim)
     $scale = [Math]::Min($W / [Math]::Max(1.0, $page.Size.Width), $maxDim / [Math]::Max(1.0, $h))
@@ -699,94 +978,132 @@ function OcrRegion($page, [double]$y, [double]$h, [bool]$useRect) {
     $opt.DestinationWidth = [uint32][Math]::Floor($page.Size.Width * $scale)
     $opt.DestinationHeight = [uint32][Math]::Floor($h * $scale)
     $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-    AwaitAction ($page.RenderToStreamAsync($stream, $opt))
     try {
-        if ($script:prep) {
-            try {
-                # сначала улучшенное изображение; если текст «грязный» — ещё чёрно-белое и исходное, берётся лучшее
-                $vars = [OcrPrep]::Prepare((StreamBytes $stream))
-                $script:prepInfo = [OcrPrep]::LastInfo
-                $best = OcrBytes $vars[0]; $bestScore = TextScore $best; $name = 'улучшенный'
-                if ((TextQuality $best) -lt 0.97) {
-                    $t = OcrBytes $vars[1]; $sc = TextScore $t
-                    if ($sc -gt $bestScore) { $best = $t; $bestScore = $sc; $name = 'чёрно-белый' }
-                    if ((TextQuality $best) -lt 0.85) {
-                        $stream.Seek([uint64]0)
-                        $t = OcrSoftware $stream; $sc = TextScore $t
-                        if ($sc -gt $bestScore) { $best = $t; $bestScore = $sc; $name = 'исходный' }
-                    }
-                }
-                $script:variants[$name]++
-                return $best
-            } catch {
-                Log ('Улучшение изображения не сработало, дальше распознаю как есть: ' + $_.Exception.Message)
-                $script:prep = $false
-            }
-        }
-        $stream.Seek([uint64]0)
-        $script:variants['исходный']++
-        return OcrSoftware $stream
+        AwaitAction ($page.RenderToStreamAsync($stream, $opt))
+        return OcrBest (StreamBytes $stream)
     } finally { $stream.Dispose() }
+}
+# картинка (jpg, png, tif — и многостраничный tif): каждая страница половинками, ширина ~2400 точек
+function ScaledPng($bmp, $src) {
+    $w = [Math]::Min(2400.0, $maxDim); $scale = $w / $src.Width; $h = $src.Height * $scale
+    if ($h -gt $maxDim) { $scale = $maxDim / $src.Height; $w = $src.Width * $scale; $h = $maxDim }
+    $out = New-Object Drawing.Bitmap([int]$w, [int]$h)
+    $g = [Drawing.Graphics]::FromImage($out)
+    $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.Clear([Drawing.Color]::White)
+    $g.DrawImage($bmp, (New-Object Drawing.Rectangle(0, 0, [int]$w, [int]$h)), $src, [Drawing.GraphicsUnit]::Pixel)
+    $g.Dispose()
+    $ms = New-Object IO.MemoryStream
+    $out.Save($ms, [Drawing.Imaging.ImageFormat]::Png)
+    $out.Dispose()
+    return , $ms.ToArray()
+}
+function ImageText([string]$path) {
+    Add-Type -AssemblyName System.Drawing
+    $img = [Drawing.Image]::FromFile($path)
+    try {
+        $pages = 1
+        try { $pages = $img.GetFrameCount([Drawing.Imaging.FrameDimension]::Page) } catch { $pages = 1 }
+        $total = $pages
+        $pages = [Math]::Min($pages, $MaxPages)
+        $sb = New-Object Text.StringBuilder
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        for ($i = 0; $i -lt $pages; $i++) {
+            if ($watch.Elapsed.TotalSeconds -gt $MaxSeconds) { $script:cutNote = 'распознано ' + $i + ' стр. за отведённое время'; break }
+            if ($total -gt 1) { [void]$img.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Page, $i) }
+            $bmp = New-Object Drawing.Bitmap($img)
+            try {
+                $W = $bmp.Width; $H = $bmp.Height
+                if ($H -gt 1.2 * $W) {
+                    [void]$sb.Append((OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, 0, $W, [int]($H * 0.53))))))
+                    [void]$sb.Append((OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, [int]($H * 0.47), $W, ($H - [int]($H * 0.47)))))))
+                } else {
+                    [void]$sb.Append((OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, 0, $W, $H)))))
+                }
+            } finally { $bmp.Dispose() }
+            [void]$sb.AppendLine('')
+        }
+        return @{ Text = $sb.ToString(); Pages = $total }
+    } finally { $img.Dispose() }
 }
 $script:halves = $true
 
-# ---------- файлы ----------
-foreach ($pdf in Get-ChildItem -LiteralPath $Dir -Filter '*.pdf') {
+# ---------- файлы: PDF, сканы-картинки, документы Word ----------
+$EXTS = @('.pdf', '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp', '.docx')
+foreach ($file in @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $EXTS -contains $_.Extension.ToLower() })) {
     $res = [ordered]@{}
     try {
-        $sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdf.FullName)) ([Windows.Storage.StorageFile])
-        $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
-        # 1) текстовый слой: если в PDF есть настоящий текст — он точнее любого распознавания
+        $ext = $file.Extension.ToLower()
+        foreach ($k in @($script:variants.Keys)) { $script:variants[$k] = 0 }
+        $script:cutNote = ''
+        $pagesCount = 1
         $text = ''
         $source = ''
-        try { $text = PdfText $pdf.FullName } catch { $text = '' }
-        $layer = $text
-        # текстовый слой берём, только если он нормальный (бывает «мусорный» слой от сканера с плохим распознаванием)
-        if ((Cyrillic $text) -ge 300 -and (TextQuality $text) -ge 0.8) { $source = 'текст PDF' }
-        else {
-            foreach ($k in @($script:variants.Keys)) { $script:variants[$k] = 0 }
-            # 2) скан — распознавание
-            if ($engine -eq $null) { throw $noOcr }
-            $sb = New-Object System.Text.StringBuilder
-            $pages = [Math]::Min([int]$doc.PageCount, $MaxPages)
-            $watch = [Diagnostics.Stopwatch]::StartNew()
-            for ($i = 0; $i -lt $pages; $i++) {
-                if ($watch.Elapsed.TotalSeconds -gt $MaxSeconds) { $res['Обрезано'] = 'распознано ' + $i + ' стр. за отведённое время'; break }
-                $page = $doc.GetPage([uint32]$i)
-                $H = $page.Size.Height
-                $done = $false
-                if ($script:halves) {
-                    try {
-                        [void]$sb.Append((OcrRegion $page 0 ($H * 0.53) $true))
-                        [void]$sb.Append((OcrRegion $page ($H * 0.47) ($H * 0.53) $true))
-                        $done = $true
-                    } catch { $script:halves = $false }
-                }
-                if (-not $done) { [void]$sb.Append((OcrRegion $page 0 $H $false)) }
-                [void]$sb.AppendLine('')
-                $page.Dispose()
-            }
-            $text = FixOcrDigits $sb.ToString()
-            $source = 'распознавание скана'
-            if ($script:prep -or $script:variants['улучшенный'] + $script:variants['чёрно-белый'] -gt 0) {
-                $parts = @(); foreach ($k in 'улучшенный', 'чёрно-белый', 'исходный') { if ($script:variants[$k] -gt 0) { $parts += ($k + ' ' + $script:variants[$k]) } }
-                $res['Предобработка'] = $script:prepInfo + '; лучший вариант по частям страниц: ' + ($parts -join ', ')
-            }
-            if ((Cyrillic $layer) -ge 300 -and (TextScore $layer) -gt (TextScore $text)) { $text = $layer; $source = 'текст PDF (лучше распознавания)' }
+        $ocrUsed = $false
+        if ($ext -eq '.docx') {
+            $text = DocxText $file.FullName
+            $source = 'документ Word'
         }
-        [IO.File]::WriteAllText($pdf.FullName + '.txt', $text, [Text.Encoding]::UTF8)
-        $cut = $res['Обрезано']; $prepNote = $res['Предобработка']
+        elseif ($ext -eq '.pdf') {
+            $sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($file.FullName)) ([Windows.Storage.StorageFile])
+            $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
+            $pagesCount = [int]$doc.PageCount
+            # 1) текстовый слой: если в PDF есть настоящий текст — он точнее любого распознавания
+            try { $text = PdfText $file.FullName } catch { $text = '' }
+            $layer = $text
+            # текстовый слой берём, только если он нормальный (бывает «мусорный» слой от сканера с плохим распознаванием)
+            if ((Cyrillic $text) -ge 300 -and (TextQuality $text) -ge 0.8) { $source = 'текст PDF' }
+            else {
+                # 2) скан — распознавание
+                if ($engine -eq $null) { throw $noOcr }
+                $sb = New-Object System.Text.StringBuilder
+                $pages = [Math]::Min($pagesCount, $MaxPages)
+                $watch = [Diagnostics.Stopwatch]::StartNew()
+                for ($i = 0; $i -lt $pages; $i++) {
+                    if ($watch.Elapsed.TotalSeconds -gt $MaxSeconds) { $script:cutNote = 'распознано ' + $i + ' стр. за отведённое время'; break }
+                    $page = $doc.GetPage([uint32]$i)
+                    $H = $page.Size.Height
+                    $done = $false
+                    if ($script:halves) {
+                        try {
+                            [void]$sb.Append((OcrRegion $page 0 ($H * 0.53) $true))
+                            [void]$sb.Append((OcrRegion $page ($H * 0.47) ($H * 0.53) $true))
+                            $done = $true
+                        } catch { $script:halves = $false }
+                    }
+                    if (-not $done) { [void]$sb.Append((OcrRegion $page 0 $H $false)) }
+                    [void]$sb.AppendLine('')
+                    $page.Dispose()
+                }
+                $text = FixOcrDigits $sb.ToString()
+                $source = 'распознавание скана'
+                $ocrUsed = $true
+                if ((Cyrillic $layer) -ge 300 -and (TextScore $layer) -gt (TextScore $text)) { $text = $layer; $source = 'текст PDF (лучше распознавания)'; $ocrUsed = $false }
+            }
+        }
+        else {
+            if ($engine -eq $null) { throw $noOcr }
+            $img = ImageText $file.FullName
+            $text = FixOcrDigits $img.Text
+            $pagesCount = $img.Pages
+            $source = 'распознавание картинки'
+            $ocrUsed = $true
+        }
+        [IO.File]::WriteAllText($file.FullName + '.txt', $text, [Text.Encoding]::UTF8)
         $res = Find $text
-        if ($cut) { $res['Обрезано'] = $cut }
-        if ($prepNote) { $res['Предобработка'] = $prepNote }
+        if ($script:cutNote) { $res['Обрезано'] = $script:cutNote }
+        if ($ocrUsed -and ($script:variants['улучшенный'] + $script:variants['чёрно-белый'] -gt 0)) {
+            $parts = @(); foreach ($k in 'улучшенный', 'чёрно-белый', 'исходный') { if ($script:variants[$k] -gt 0) { $parts += ($k + ' ' + $script:variants[$k]) } }
+            $res['Предобработка'] = $script:prepInfo + '; лучший вариант по частям страниц: ' + ($parts -join ', ')
+        }
         $res['Качество'] = [Math]::Round((TextQuality $text) * 100)
         $res['Источник'] = $source
-        $res['Страниц'] = [int]$doc.PageCount
+        $res['Страниц'] = $pagesCount
         $res['Символов'] = $text.Length
     } catch {
         $res['Ошибка'] = $_.Exception.Message
     }
-    [IO.File]::WriteAllText($pdf.FullName + '.json', ($res | ConvertTo-Json -Depth 3), (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText($file.FullName + '.json', ($res | ConvertTo-Json -Depth 3), (New-Object Text.UTF8Encoding($false)))
 }
 Log 'ГОТОВО'
 exit 0
