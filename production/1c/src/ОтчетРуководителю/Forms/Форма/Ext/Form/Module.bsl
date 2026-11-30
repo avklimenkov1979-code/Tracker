@@ -11934,6 +11934,13 @@
 		Ключ = Строка(Стр.Файл.УникальныйИдентификатор());
 		Р.Ключи.Добавить(Ключ);
 		Было = Кэш[Ключ];
+		// старые договоры на 11 месяцев не распознаём повторно (даже при «распознать заново»)
+		Если ТипЗнч(Было) = Тип("Структура") И Было.Изменен = Стр.Изменен И ПустаяСтрока(Было.Ошибка)
+			И ЭтоСтарыйОдиннадцатимесячный(Было, НачалоДня(П.День)) Тогда
+			Было.Арендатор = Стр.Арендатор;
+			Р.Пропущено = Р.Пропущено + 1;
+			Продолжить;
+		КонецЕсли;
 		Если НЕ Заново И ТипЗнч(Было) = Тип("Структура") И Было.Изменен = Стр.Изменен И ПустаяСтрока(Было.Ошибка)
 			И Было.Свойство("ВерсияРазбора") И Было.ВерсияРазбора = ВерсияРазбораДоговоров() Тогда
 			Было.Арендатор = Стр.Арендатор;
@@ -12108,7 +12115,7 @@
 	Для Каждого Имя Из СтрРазделить("Площадь,Ставка,ВМесяц,Индексация,Страниц,Символов,СрокМесяцев,Пролонгация,Бессрочный,СтавкаНДС", ",") Цикл
 		Р.Вставить(Имя, 0);
 	КонецЦикла;
-	Для Каждого Имя Из СтрРазделить("НДС,НДСставки,Адрес,Номер,ЦитатаПлощадь,ЦитатаСтавка,ЦитатаВМесяц,ЦитатаСрок,ЦитатаИндексация,Проверить,Обрезано", ",") Цикл
+	Для Каждого Имя Из СтрРазделить("НДС,НДСставки,Адрес,Номер,ЦитатаПлощадь,ЦитатаСтавка,ЦитатаВМесяц,ЦитатаСрок,ЦитатаИндексация,Проверить,Обрезано,Источник", ",") Цикл
 		Р.Вставить(Имя, "");
 	КонецЦикла;
 	Р.Вставить("СрокДо", Дата(1, 1, 1));
@@ -12126,7 +12133,26 @@
 &НаСервереБезКонтекста
 Функция ВерсияРазбораДоговоров()
 
-	Возврат 3;
+	Возврат 4;
+
+КонецФункции
+
+// Старый договор на 11 месяцев (их перезаключают каждый год): срок 11 месяцев и уже закончился.
+// Такие не показываются и повторно не распознаются.
+&НаСервереБезКонтекста
+Функция ЭтоСтарыйОдиннадцатимесячный(Д, Сегодня)
+
+	Если НЕ ЗначениеЗаполнено(Д.СрокДо) ИЛИ Д.СрокДо >= Сегодня Тогда
+		Возврат Ложь;
+	КонецЕсли;
+	Месяцев = ?(Д.Свойство("СрокМесяцев"), Д.СрокМесяцев, 0);
+	Если Месяцев = 0 Тогда
+		Начало = ?(Д.Свойство("ДатаНачала") И ЗначениеЗаполнено(Д.ДатаНачала), Д.ДатаНачала, Д.ДатаДоговора);
+		Если ЗначениеЗаполнено(Начало) И Д.СрокДо > Начало Тогда
+			Месяцев = (Д.СрокДо - Начало) / 86400 / 30.44;
+		КонецЕсли;
+	КонецЕсли;
+	Возврат Месяцев >= 10.5 И Месяцев <= 11.6;
 
 КонецФункции
 
@@ -12347,6 +12373,10 @@
 			Ошибочные.Добавить(Д);
 			Продолжить;
 		КонецЕсли;
+		Если ЭтоСтарыйОдиннадцатимесячный(Д, НачалоДня(П.День)) Тогда
+			Старые11.Добавить(Д);
+			Продолжить;
+		КонецЕсли;
 		НовСтр = Список.Добавить();
 		НовСтр.Арендатор = Д.Арендатор;
 		НовСтр.ИмяАрендатора = Строка(Д.Арендатор);
@@ -12364,6 +12394,7 @@
 	Действующие = Новый Массив;
 	Статусы = Новый Соответствие; // результат → статус для таблицы «где найдены»
 	Дубли = Новый Массив;
+	Старые11 = Новый Массив;
 	Истекшие = Новый Массив;
 	ИстекшиеСНачислением = Новый Массив;
 	ПредыдущийКлюч = Неопределено;
@@ -12402,6 +12433,9 @@
 	Для Каждого Д Из ИстекшиеСНачислением Цикл
 		Статусы.Вставить(Д, "срок истёк, начисления идут");
 	КонецЦикла;
+	Для Каждого Д Из Старые11 Цикл
+		Статусы.Вставить(Д, "старый договор на 11 мес. — пропущен");
+	КонецЦикла;
 	ЗаголовокРаздела(В, "Договоры аренды на " + Формат(П.День, "ДФ='d MMMM yyyy'"));
 	Если Действующие.Количество() = 0 Тогда
 		Примечание(В, "Действующих распознанных договоров нет. Нажмите «Договоры аренды → Договоры аренды из PDF», чтобы распознать файлы из карточек арендаторов.");
@@ -12427,6 +12461,9 @@
 	КонецЦикла;
 	Если Скрыто.Количество() > 0 Тогда
 		Примечание(В, "Не показаны договоры с истёкшим сроком и без начислений (" + Формат(Скрыто.Количество(), "ЧГ=0") + "): " + Лев(СтрСоединить(Скрыто, "; "), 1500) + ".");
+	КонецЕсли;
+	Если Старые11.Количество() > 0 Тогда
+		Примечание(В, "Старые договоры на 11 месяцев (срок закончился) не показываются и повторно не распознаются: " + Формат(Старые11.Количество(), "ЧГ=0") + " шт.");
 	КонецЕсли;
 	Скрыто = Новый Массив;
 	Для Каждого Д Из Дубли Цикл
@@ -12494,7 +12531,8 @@
 			Ячейка(В, 2, "ошибка: " + Лев(Д.Ошибка, 120), , ЦветКрит(), , 8, 6, Истина);
 			Статус = "не распознан";
 		Иначе
-			Ячейка(В, 2, Формат(Д.Страниц, "ЧН=0; ЧГ=0") + " стр., " + Формат(Д.Символов, "ЧН=0; ЧГ=0") + " симв."
+			Ячейка(В, 2, ПолеДоговора(Д, "Источник", "") + ?(ПолеДоговора(Д, "Источник", "") = "", "", Символы.ПС)
+				+ Формат(Д.Страниц, "ЧН=0; ЧГ=0") + " стр., " + Формат(Д.Символов, "ЧН=0; ЧГ=0") + " симв."
 				+ ?(ПолеДоговора(Д, "Обрезано", "") = "", "", Символы.ПС + ПолеДоговора(Д, "Обрезано", "")), , ?(Д.Символов < 500, ЦветКрит(), Неопределено), , 8, , Истина);
 			Ячейка(В, 3, ?(Д.Площадь = 0, "не найдена", ФорматЧисла(Д.Площадь) + " м²"), , ?(Д.Площадь = 0, ЦветВнимание(), Неопределено), , 8);
 			Ячейка(В, 4, ?(Д.ВМесяц = 0, "не найдена", ФорматДенег(ПлатаБезНДС(Д, П.День)) + " без НДС" + Символы.ПС
@@ -13011,10 +13049,8 @@
 	Строки.Добавить("foreach ($tag in @('ru', 'ru-RU')) {");
 	Строки.Добавить("    if ($engine -eq $null) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language($tag))) }");
 	Строки.Добавить("}");
-	Строки.Добавить("if ($engine -eq $null) {");
-	Строки.Добавить("    Log 'ОШИБКА: в Windows не установлено распознавание текста для русского языка. Параметры - Время и язык - Язык - Русский - Параметры - Распознавание текста (или администратор: Add-WindowsCapability -Online -Name Language.OCR~~~ru-RU~0.0.1.0).'");
-	Строки.Добавить("    exit 3");
-	Строки.Добавить("}");
+	Строки.Добавить("$noOcr = 'в Windows не установлено распознавание текста для русского языка (Параметры - Время и язык - Язык - Русский - Параметры - Распознавание текста); договоры-сканы не распознаются, договоры из Word читаются'");
+	Строки.Добавить("if ($engine -eq $null) { Log ('ВНИМАНИЕ: ' + $noOcr) }");
 	Строки.Добавить("");
 	Строки.Добавить("# ---------- поиск показателей в тексте ----------");
 	Строки.Добавить("# число: «1 500 000,00», «1500 000» (распознавание часто теряет пробел), «150000.00»");
@@ -13199,7 +13235,7 @@
 	Строки.Добавить("    if ($flat -match '(?i)пролонгир|автоматически\s+продл|считается\s+продл\w*|продлевается\s+на\s+(?:тот\s+же|такой\s+же|каждый|следующ|аналогичн|один|1)') { $r['Пролонгация'] = 1 }");
 	Строки.Добавить("");
 	Строки.Добавить("    # индексация, %");
-	Строки.Добавить("    $m = [regex]::Match($flat, 'индексац\w*[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*%', $opt)");
+	Строки.Добавить("    $m = [regex]::Match($flat, '(?:индекс(?:ац|ир)\w*|увеличива\w*\s+(?:арендн\w*\s+)?плат\w*|повыш\w*\s+(?:арендн\w*\s+)?плат\w*)[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент)', $opt)");
 	Строки.Добавить("    if ($m.Success) { $r['Индексация'] = ToNum $m.Groups[1].Value; $r['ЦитатаИндексация'] = Quote $flat $m }");
 	Строки.Добавить("");
 	Строки.Добавить("    # плата против площадь × ставка");
@@ -13219,38 +13255,290 @@
 	Строки.Добавить("    return $r");
 	Строки.Добавить("}");
 	Строки.Добавить("");
+	Строки.Добавить("# ---------- текстовый слой PDF (договоры из Word/1С): точный текст без распознавания ----------");
+	Строки.Добавить("$L1 = [Text.Encoding]::GetEncoding(28591)");
+	Строки.Добавить("$RX_S = [Text.RegularExpressions.RegexOptions]::Singleline");
+	Строки.Добавить("function Inflate([byte[]]$b) {");
+	Строки.Добавить("    foreach ($skip in 2, 0) {");
+	Строки.Добавить("        try {");
+	Строки.Добавить("            if ($b.Length -le $skip) { continue }");
+	Строки.Добавить("            $ms = New-Object IO.MemoryStream($b, $skip, $b.Length - $skip)");
+	Строки.Добавить("            $ds = New-Object IO.Compression.DeflateStream($ms, [IO.Compression.CompressionMode]::Decompress)");
+	Строки.Добавить("            $out = New-Object IO.MemoryStream");
+	Строки.Добавить("            $ds.CopyTo($out)");
+	Строки.Добавить("            $ds.Dispose()");
+	Строки.Добавить("            if ($out.Length -gt 0) { return ,$out.ToArray() }");
+	Строки.Добавить("        } catch { }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    return ,([byte[]]@())");
+	Строки.Добавить("}");
+	Строки.Добавить("function A85([byte[]]$b) {");
+	Строки.Добавить("    $t = $L1.GetString($b)");
+	Строки.Добавить("    $e = $t.IndexOf('~>'); if ($e -ge 0) { $t = $t.Substring(0, $e) }");
+	Строки.Добавить("    $t = $t -replace '\s', ''");
+	Строки.Добавить("    if ($t.StartsWith('<~')) { $t = $t.Substring(2) }");
+	Строки.Добавить("    $out = New-Object Collections.Generic.List[byte]");
+	Строки.Добавить("    $grp = New-Object Collections.Generic.List[int]");
+	Строки.Добавить("    foreach ($ch in $t.ToCharArray()) {");
+	Строки.Добавить("        if ($ch -eq 'z' -and $grp.Count -eq 0) { 0..3 | ForEach-Object { $out.Add(0) }; continue }");
+	Строки.Добавить("        $grp.Add([int]$ch - 33)");
+	Строки.Добавить("        if ($grp.Count -eq 5) {");
+	Строки.Добавить("            [uint64]$v = 0; foreach ($d in $grp) { $v = $v * 85 + $d }");
+	Строки.Добавить("            $out.Add([byte](($v -shr 24) -band 255)); $out.Add([byte](($v -shr 16) -band 255)); $out.Add([byte](($v -shr 8) -band 255)); $out.Add([byte]($v -band 255))");
+	Строки.Добавить("            $grp.Clear()");
+	Строки.Добавить("        }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    if ($grp.Count -gt 1) {");
+	Строки.Добавить("        $n = $grp.Count; while ($grp.Count -lt 5) { $grp.Add(84) }");
+	Строки.Добавить("        [uint64]$v = 0; foreach ($d in $grp) { $v = $v * 85 + $d }");
+	Строки.Добавить("        $bytes = @([byte](($v -shr 24) -band 255), [byte](($v -shr 16) -band 255), [byte](($v -shr 8) -band 255), [byte]($v -band 255))");
+	Строки.Добавить("        for ($i = 0; $i -lt $n - 1; $i++) { $out.Add($bytes[$i]) }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    return ,$out.ToArray()");
+	Строки.Добавить("}");
+	Строки.Добавить("function StreamData([string]$body) {");
+	Строки.Добавить("    $m = [regex]::Match($body, 'stream\r?\n')");
+	Строки.Добавить("    if (-not $m.Success) { return '' }");
+	Строки.Добавить("    $e = $body.LastIndexOf('endstream')");
+	Строки.Добавить("    if ($e -lt $m.Index) { return '' }");
+	Строки.Добавить("    $data = $body.Substring($m.Index + $m.Length, $e - $m.Index - $m.Length)");
+	Строки.Добавить("    if ($data.EndsWith(""`r`n"")) { $data = $data.Substring(0, $data.Length - 2) } elseif ($data.EndsWith(""`n"")) { $data = $data.Substring(0, $data.Length - 1) }");
+	Строки.Добавить("    $head = $body.Substring(0, $m.Index)");
+	Строки.Добавить("    $b = $L1.GetBytes($data)");
+	Строки.Добавить("    if ($head.Contains('/ASCII85Decode')) { $b = A85 $b }");
+	Строки.Добавить("    if ($head.Contains('/FlateDecode')) { $b = Inflate $b }");
+	Строки.Добавить("    elseif ($head -match '/Filter') { if (-not $head.Contains('/ASCII85Decode')) { return '' } }");
+	Строки.Добавить("    return $L1.GetString($b)");
+	Строки.Добавить("}");
+	Строки.Добавить("function RefObj($objs, [string]$s) {");
+	Строки.Добавить("    $m = [regex]::Match($s, '^\s*(\d+)\s+\d+\s+R')");
+	Строки.Добавить("    if ($m.Success) { $o = $objs[[int]$m.Groups[1].Value]; if ($o -eq $null) { return '' }; return $o }");
+	Строки.Добавить("    return $s");
+	Строки.Добавить("}");
+	Строки.Добавить("function HexToUni([string]$h) {");
+	Строки.Добавить("    if ($h.Length % 2 -eq 1) { $h += '0' }");
+	Строки.Добавить("    $bytes = New-Object byte[] ($h.Length / 2)");
+	Строки.Добавить("    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) }");
+	Строки.Добавить("    if ($bytes.Length -eq 1) { return [string][char]$bytes[0] }");
+	Строки.Добавить("    return [Text.Encoding]::BigEndianUnicode.GetString($bytes)");
+	Строки.Добавить("}");
+	Строки.Добавить("function ParseCMap([string]$text) {");
+	Строки.Добавить("    $map = @{}; $width = 1");
+	Строки.Добавить("    $m = [regex]::Match($text, 'begincodespacerange\s*<([0-9A-Fa-f]+)>')");
+	Строки.Добавить("    if ($m.Success) { $width = [int]($m.Groups[1].Value.Length / 2) }");
+	Строки.Добавить("    foreach ($blk in [regex]::Matches($text, 'beginbfchar(.*?)endbfchar', $RX_S)) {");
+	Строки.Добавить("        foreach ($p in [regex]::Matches($blk.Groups[1].Value, '<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>')) {");
+	Строки.Добавить("            $map[[Convert]::ToInt32($p.Groups[1].Value, 16)] = HexToUni $p.Groups[2].Value");
+	Строки.Добавить("        }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    foreach ($blk in [regex]::Matches($text, 'beginbfrange(.*?)endbfrange', $RX_S)) {");
+	Строки.Добавить("        foreach ($p in [regex]::Matches($blk.Groups[1].Value, '<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(<[0-9A-Fa-f]+>|\[[^\]]*\])')) {");
+	Строки.Добавить("            $lo = [Convert]::ToInt32($p.Groups[1].Value, 16); $hi = [Convert]::ToInt32($p.Groups[2].Value, 16)");
+	Строки.Добавить("            $dst = $p.Groups[3].Value");
+	Строки.Добавить("            if ($hi - $lo -gt 5000) { continue }");
+	Строки.Добавить("            if ($dst.StartsWith('<')) {");
+	Строки.Добавить("                $base = [Convert]::ToInt32($dst.Substring(1, $dst.Length - 2), 16)");
+	Строки.Добавить("                for ($k = $lo; $k -le $hi; $k++) { $map[$k] = [string][char]($base + $k - $lo) }");
+	Строки.Добавить("            } else {");
+	Строки.Добавить("                $k = $lo");
+	Строки.Добавить("                foreach ($h in [regex]::Matches($dst, '<([0-9A-Fa-f]+)>')) { $map[$k] = HexToUni $h.Groups[1].Value; $k++ }");
+	Строки.Добавить("            }");
+	Строки.Добавить("        }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    return @{ Map = $map; Width = $width }");
+	Строки.Добавить("}");
+	Строки.Добавить("function DecodeStr([string]$s, $font) {");
+	Строки.Добавить("    if ($font -eq $null -or $font.Map.Count -eq 0) { return $s }");
+	Строки.Добавить("    $w = $font.Width; $sb = New-Object Text.StringBuilder");
+	Строки.Добавить("    for ($i = 0; $i + $w -le $s.Length; $i += $w) {");
+	Строки.Добавить("        $code = 0; for ($j = 0; $j -lt $w; $j++) { $code = $code * 256 + [int]$s[$i + $j] }");
+	Строки.Добавить("        $u = $font.Map[$code]; if ($u -ne $null) { [void]$sb.Append($u) }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    return $sb.ToString()");
+	Строки.Добавить("}");
+	Строки.Добавить("function Unescape([string]$s) {");
+	Строки.Добавить("    return [regex]::Replace($s, '\\([0-7]{1,3}|[\s\S])', {");
+	Строки.Добавить("            param($m)");
+	Строки.Добавить("            $c = $m.Groups[1].Value");
+	Строки.Добавить("            if ($c -match '^[0-7]+$') { return [string][char]([Convert]::ToInt32($c, 8) -band 255) }");
+	Строки.Добавить("            switch ($c) { 'n' { return ""`n"" } 'r' { return ""`r"" } 't' { return ""`t"" } 'b' { return ""`b"" } 'f' { return ""`f"" } default { return $c } }");
+	Строки.Добавить("        })");
+	Строки.Добавить("}");
+	Строки.Добавить("function PageFonts($objs, [string]$page) {");
+	Строки.Добавить("    $fonts = @{}");
+	Строки.Добавить("    $res = $page");
+	Строки.Добавить("    $m = [regex]::Match($page, '/Resources\s*(\d+\s+\d+\s+R)')");
+	Строки.Добавить("    if ($m.Success) { $res = RefObj $objs $m.Groups[1].Value }");
+	Строки.Добавить("    $fd = $res");
+	Строки.Добавить("    $m = [regex]::Match($res, '/Font\s*(\d+\s+\d+\s+R)')");
+	Строки.Добавить("    if ($m.Success) { $fd = RefObj $objs $m.Groups[1].Value }");
+	Строки.Добавить("    else { $m = [regex]::Match($res, '/Font\s*<<(.*?)>>', $RX_S); if ($m.Success) { $fd = $m.Groups[1].Value } }");
+	Строки.Добавить("    foreach ($f in [regex]::Matches($fd, '/([^\s/<>\[\]()]+)\s+(\d+)\s+\d+\s+R')) {");
+	Строки.Добавить("        $fo = $objs[[int]$f.Groups[2].Value]");
+	Строки.Добавить("        if ($fo -eq $null -or ($fo -notmatch '/Font\b' -and $fo -notmatch '/BaseFont')) { continue }");
+	Строки.Добавить("        $t = [regex]::Match($fo, '/ToUnicode\s+(\d+)\s+\d+\s+R')");
+	Строки.Добавить("        if ($t.Success -and $objs[[int]$t.Groups[1].Value] -ne $null) { $fonts[$f.Groups[1].Value] = ParseCMap (StreamData $objs[[int]$t.Groups[1].Value]) }");
+	Строки.Добавить("        else { $fonts[$f.Groups[1].Value] = $null }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    return $fonts");
+	Строки.Добавить("}");
+	Строки.Добавить("$TOK = [regex]'\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>|\[|\]|/[^\s/\[\]()<>]+|-?\d*\.?\d+|[A-Za-z''""*]+'");
+	Строки.Добавить("function PageText($objs, [string]$page) {");
+	Строки.Добавить("    $fonts = PageFonts $objs $page");
+	Строки.Добавить("    $m = [regex]::Match($page, '/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)')");
+	Строки.Добавить("    if (-not $m.Success) { return '' }");
+	Строки.Добавить("    $content = New-Object Text.StringBuilder");
+	Строки.Добавить("    foreach ($r in [regex]::Matches($m.Groups[1].Value, '(\d+)\s+\d+\s+R')) {");
+	Строки.Добавить("        $o = $objs[[int]$r.Groups[1].Value]; if ($o -ne $null) { [void]$content.Append((StreamData $o)); [void]$content.Append(""`n"") }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    $out = New-Object Text.StringBuilder");
+	Строки.Добавить("    $font = $null");
+	Строки.Добавить("    $stack = New-Object Collections.ArrayList");
+	Строки.Добавить("    foreach ($tm in $TOK.Matches($content.ToString())) {");
+	Строки.Добавить("        $t = $tm.Value");
+	Строки.Добавить("        $c0 = $t[0]");
+	Строки.Добавить("        if ($c0 -eq '(') { [void]$stack.Add(@('s', (Unescape $t.Substring(1, $t.Length - 2)))) }");
+	Строки.Добавить("        elseif ($c0 -eq '<') {");
+	Строки.Добавить("            $h = $t.Substring(1, $t.Length - 2) -replace '\s', ''");
+	Строки.Добавить("            if ($h.Length % 2 -eq 1) { $h += '0' }");
+	Строки.Добавить("            $sb2 = New-Object Text.StringBuilder");
+	Строки.Добавить("            for ($i = 0; $i -lt $h.Length; $i += 2) { [void]$sb2.Append([char][Convert]::ToInt32($h.Substring($i, 2), 16)) }");
+	Строки.Добавить("            [void]$stack.Add(@('s', $sb2.ToString()))");
+	Строки.Добавить("        }");
+	Строки.Добавить("        elseif ($t -eq '[') { [void]$stack.Add(@('[', $null)) }");
+	Строки.Добавить("        elseif ($t -eq ']') {");
+	Строки.Добавить("            $arr = New-Object Collections.ArrayList");
+	Строки.Добавить("            while ($stack.Count -gt 0 -and $stack[$stack.Count - 1][0] -ne '[') { $arr.Insert(0, $stack[$stack.Count - 1]); $stack.RemoveAt($stack.Count - 1) }");
+	Строки.Добавить("            if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }");
+	Строки.Добавить("            [void]$stack.Add(@('a', $arr))");
+	Строки.Добавить("        }");
+	Строки.Добавить("        elseif ($c0 -eq '/') { [void]$stack.Add(@('n', $t.Substring(1))) }");
+	Строки.Добавить("        elseif ($t -match '^-?\d*\.?\d+$') { [void]$stack.Add(@('d', [double]::Parse($t, [Globalization.CultureInfo]::InvariantCulture))) }");
+	Строки.Добавить("        else {");
+	Строки.Добавить("            switch -CaseSensitive ($t) {");
+	Строки.Добавить("                'Tf' { foreach ($x in $stack) { if ($x[0] -eq 'n') { $font = $fonts[$x[1]] } } }");
+	Строки.Добавить("                'Tj' { $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }");
+	Строки.Добавить("                ""'"" { [void]$out.Append(""`n""); $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }");
+	Строки.Добавить("                '""' { [void]$out.Append(""`n""); $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }");
+	Строки.Добавить("                'TJ' {");
+	Строки.Добавить("                    $arr = $null; foreach ($x in $stack) { if ($x[0] -eq 'a') { $arr = $x[1] } }");
+	Строки.Добавить("                    if ($arr -ne $null) { foreach ($x in $arr) { if ($x[0] -eq 's') { [void]$out.Append((DecodeStr $x[1] $font)) } elseif ($x[0] -eq 'd' -and $x[1] -lt -180) { [void]$out.Append(' ') } } }");
+	Строки.Добавить("                }");
+	Строки.Добавить("                { $_ -eq 'Td' -or $_ -eq 'TD' } {");
+	Строки.Добавить("                    $nums = @(); foreach ($x in $stack) { if ($x[0] -eq 'd') { $nums += $x[1] } }");
+	Строки.Добавить("                    if ($nums.Count -ge 2 -and [Math]::Abs($nums[$nums.Count - 1]) -gt 0.5) { [void]$out.Append(""`n"") } else { [void]$out.Append(' ') }");
+	Строки.Добавить("                }");
+	Строки.Добавить("                { $_ -eq 'T*' -or $_ -eq 'Tm' -or $_ -eq 'ET' } { [void]$out.Append(""`n"") }");
+	Строки.Добавить("            }");
+	Строки.Добавить("            $stack.Clear()");
+	Строки.Добавить("        }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    return $out.ToString()");
+	Строки.Добавить("}");
+	Строки.Добавить("function PdfText([string]$path) {");
+	Строки.Добавить("    $raw = $L1.GetString([IO.File]::ReadAllBytes($path))");
+	Строки.Добавить("    $objs = @{}");
+	Строки.Добавить("    foreach ($m in [regex]::Matches($raw, '(\d+)\s+\d+\s+obj\b(.*?)\bendobj', $RX_S)) { $objs[[int]$m.Groups[1].Value] = $m.Groups[2].Value }");
+	Строки.Добавить("    # объекты внутри потоков объектов (PDF из Word 2010+)");
+	Строки.Добавить("    foreach ($k in @($objs.Keys)) {");
+	Строки.Добавить("        $body = $objs[$k]");
+	Строки.Добавить("        if ($body -notmatch '/Type\s*/ObjStm') { continue }");
+	Строки.Добавить("        $data = StreamData $body");
+	Строки.Добавить("        $n = [regex]::Match($body, '/N\s+(\d+)'); $f = [regex]::Match($body, '/First\s+(\d+)')");
+	Строки.Добавить("        if (-not $n.Success -or -not $f.Success -or $data.Length -eq 0) { continue }");
+	Строки.Добавить("        $first = [int]$f.Groups[1].Value");
+	Строки.Добавить("        $nums = @($data.Substring(0, [Math]::Min($first, $data.Length)).Trim() -split '\s+' | Where-Object { $_ -ne '' } | ForEach-Object { [int]$_ })");
+	Строки.Добавить("        $cnt = [int]$n.Groups[1].Value");
+	Строки.Добавить("        for ($i = 0; $i -lt $cnt -and 2 * $i + 1 -lt $nums.Count; $i++) {");
+	Строки.Добавить("            $on = $nums[2 * $i]; $off = $nums[2 * $i + 1]");
+	Строки.Добавить("            $end = $data.Length - $first");
+	Строки.Добавить("            if (2 * $i + 3 -lt $nums.Count) { $end = $nums[2 * $i + 3] }");
+	Строки.Добавить("            if ($first + $off -lt $data.Length -and -not $objs.ContainsKey($on)) { $objs[$on] = $data.Substring($first + $off, [Math]::Max(0, [Math]::Min($end, $data.Length - $first) - $off)) }");
+	Строки.Добавить("        }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    $sb = New-Object Text.StringBuilder");
+	Строки.Добавить("    foreach ($k in ($objs.Keys | Sort-Object)) {");
+	Строки.Добавить("        $body = $objs[$k]");
+	Строки.Добавить("        if ($body -match '/Type\s*/Page\b(?!s)') { [void]$sb.AppendLine((PageText $objs $body)) }");
+	Строки.Добавить("    }");
+	Строки.Добавить("    return $sb.ToString()");
+	Строки.Добавить("}");
+	Строки.Добавить("function Cyrillic([string]$t) { return ([regex]::Matches($t, '[А-Яа-яЁё]')).Count }");
+	Строки.Добавить("");
+	Строки.Добавить("# ---------- исправление типовых ошибок распознавания в числах: «1О0» -> «100», «З» -> «3» ----------");
+	Строки.Добавить("function FixOcrDigits([string]$t) {");
+	Строки.Добавить("    return [regex]::Replace($t, '(?<![А-Яа-яA-Za-z])[\dОоOoЗз|lI]*\d[\dОоOoЗз|lI]*(?![А-Яа-яA-Za-z])', {");
+	Строки.Добавить("            param($m)");
+	Строки.Добавить("            $v = $m.Value");
+	Строки.Добавить("            $v = $v -creplace '[ОоOo]', '0' -creplace '[Зз]', '3' -creplace '[|lI]', '1'");
+	Строки.Добавить("            return $v");
+	Строки.Добавить("        })");
+	Строки.Добавить("}");
+	Строки.Добавить("");
+	Строки.Добавить("# ---------- распознавание страниц: половинками страницы — крупнее шрифт, точнее цифры ----------");
+	Строки.Добавить("$maxDim = 2600");
+	Строки.Добавить("try { $maxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension } catch { }");
+	Строки.Добавить("function OcrRegion($page, [double]$y, [double]$h, [bool]$useRect) {");
+	Строки.Добавить("    $W = [Math]::Min(2400.0, $maxDim)");
+	Строки.Добавить("    $scale = [Math]::Min($W / [Math]::Max(1.0, $page.Size.Width), $maxDim / [Math]::Max(1.0, $h))");
+	Строки.Добавить("    $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions");
+	Строки.Добавить("    if ($useRect) { $opt.SourceRect = New-Object Windows.Foundation.Rect(0, $y, $page.Size.Width, $h) }");
+	Строки.Добавить("    $opt.DestinationWidth = [uint32][Math]::Floor($page.Size.Width * $scale)");
+	Строки.Добавить("    $opt.DestinationHeight = [uint32][Math]::Floor($h * $scale)");
+	Строки.Добавить("    $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream");
+	Строки.Добавить("    AwaitAction ($page.RenderToStreamAsync($stream, $opt))");
+	Строки.Добавить("    $stream.Seek([uint64]0)");
+	Строки.Добавить("    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])");
+	Строки.Добавить("    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])");
+	Строки.Добавить("    $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])");
+	Строки.Добавить("    $sb = New-Object Text.StringBuilder");
+	Строки.Добавить("    foreach ($line in $ocr.Lines) { [void]$sb.AppendLine($line.Text) }");
+	Строки.Добавить("    $stream.Dispose()");
+	Строки.Добавить("    return $sb.ToString()");
+	Строки.Добавить("}");
+	Строки.Добавить("$script:halves = $true");
+	Строки.Добавить("");
 	Строки.Добавить("# ---------- файлы ----------");
 	Строки.Добавить("foreach ($pdf in Get-ChildItem -LiteralPath $Dir -Filter '*.pdf') {");
 	Строки.Добавить("    $res = [ordered]@{}");
 	Строки.Добавить("    try {");
 	Строки.Добавить("        $sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdf.FullName)) ([Windows.Storage.StorageFile])");
 	Строки.Добавить("        $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])");
-	Строки.Добавить("        $sb = New-Object System.Text.StringBuilder");
-	Строки.Добавить("        $pages = [Math]::Min([int]$doc.PageCount, $MaxPages)");
-	Строки.Добавить("        $watch = [Diagnostics.Stopwatch]::StartNew()");
-	Строки.Добавить("        for ($i = 0; $i -lt $pages; $i++) {");
-	Строки.Добавить("            if ($watch.Elapsed.TotalSeconds -gt $MaxSeconds) { $res['Обрезано'] = 'распознано ' + $i + ' стр. за отведённое время'; break }");
-	Строки.Добавить("            $page = $doc.GetPage([uint32]$i)");
-	Строки.Добавить("            $scale = [Math]::Min(2400.0 / [Math]::Max(1.0, $page.Size.Width), 3400.0 / [Math]::Max(1.0, $page.Size.Height))");
-	Строки.Добавить("            $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions");
-	Строки.Добавить("            $opt.DestinationWidth = [uint32][Math]::Floor($page.Size.Width * $scale)");
-	Строки.Добавить("            $opt.DestinationHeight = [uint32][Math]::Floor($page.Size.Height * $scale)");
-	Строки.Добавить("            $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream");
-	Строки.Добавить("            AwaitAction ($page.RenderToStreamAsync($stream, $opt))");
-	Строки.Добавить("            $stream.Seek([uint64]0)");
-	Строки.Добавить("            $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])");
-	Строки.Добавить("            $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])");
-	Строки.Добавить("            $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])");
-	Строки.Добавить("            foreach ($line in $ocr.Lines) { [void]$sb.AppendLine($line.Text) }");
-	Строки.Добавить("            [void]$sb.AppendLine('')");
-	Строки.Добавить("            $page.Dispose()");
-	Строки.Добавить("            $stream.Dispose()");
+	Строки.Добавить("        # 1) текстовый слой: если в PDF есть настоящий текст — он точнее любого распознавания");
+	Строки.Добавить("        $text = ''");
+	Строки.Добавить("        $source = ''");
+	Строки.Добавить("        try { $text = PdfText $pdf.FullName } catch { $text = '' }");
+	Строки.Добавить("        if ((Cyrillic $text) -ge 300) { $source = 'текст PDF' }");
+	Строки.Добавить("        else {");
+	Строки.Добавить("            # 2) скан — распознавание");
+	Строки.Добавить("            if ($engine -eq $null) { throw $noOcr }");
+	Строки.Добавить("            $sb = New-Object System.Text.StringBuilder");
+	Строки.Добавить("            $pages = [Math]::Min([int]$doc.PageCount, $MaxPages)");
+	Строки.Добавить("            $watch = [Diagnostics.Stopwatch]::StartNew()");
+	Строки.Добавить("            for ($i = 0; $i -lt $pages; $i++) {");
+	Строки.Добавить("                if ($watch.Elapsed.TotalSeconds -gt $MaxSeconds) { $res['Обрезано'] = 'распознано ' + $i + ' стр. за отведённое время'; break }");
+	Строки.Добавить("                $page = $doc.GetPage([uint32]$i)");
+	Строки.Добавить("                $H = $page.Size.Height");
+	Строки.Добавить("                $done = $false");
+	Строки.Добавить("                if ($script:halves) {");
+	Строки.Добавить("                    try {");
+	Строки.Добавить("                        [void]$sb.Append((OcrRegion $page 0 ($H * 0.53) $true))");
+	Строки.Добавить("                        [void]$sb.Append((OcrRegion $page ($H * 0.47) ($H * 0.53) $true))");
+	Строки.Добавить("                        $done = $true");
+	Строки.Добавить("                    } catch { $script:halves = $false }");
+	Строки.Добавить("                }");
+	Строки.Добавить("                if (-not $done) { [void]$sb.Append((OcrRegion $page 0 $H $false)) }");
+	Строки.Добавить("                [void]$sb.AppendLine('')");
+	Строки.Добавить("                $page.Dispose()");
+	Строки.Добавить("            }");
+	Строки.Добавить("            $text = FixOcrDigits $sb.ToString()");
+	Строки.Добавить("            $source = 'распознавание скана'");
 	Строки.Добавить("        }");
-	Строки.Добавить("        $text = $sb.ToString()");
 	Строки.Добавить("        [IO.File]::WriteAllText($pdf.FullName + '.txt', $text, [Text.Encoding]::UTF8)");
 	Строки.Добавить("        $cut = $res['Обрезано']");
 	Строки.Добавить("        $res = Find $text");
 	Строки.Добавить("        if ($cut) { $res['Обрезано'] = $cut }");
+	Строки.Добавить("        $res['Источник'] = $source");
 	Строки.Добавить("        $res['Страниц'] = [int]$doc.PageCount");
 	Строки.Добавить("        $res['Символов'] = $text.Length");
 	Строки.Добавить("    } catch {");

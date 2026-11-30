@@ -32,10 +32,8 @@ $engine = $null
 foreach ($tag in @('ru', 'ru-RU')) {
     if ($engine -eq $null) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language($tag))) }
 }
-if ($engine -eq $null) {
-    Log 'ОШИБКА: в Windows не установлено распознавание текста для русского языка. Параметры - Время и язык - Язык - Русский - Параметры - Распознавание текста (или администратор: Add-WindowsCapability -Online -Name Language.OCR~~~ru-RU~0.0.1.0).'
-    exit 3
-}
+$noOcr = 'в Windows не установлено распознавание текста для русского языка (Параметры - Время и язык - Язык - Русский - Параметры - Распознавание текста); договоры-сканы не распознаются, договоры из Word читаются'
+if ($engine -eq $null) { Log ('ВНИМАНИЕ: ' + $noOcr) }
 
 # ---------- поиск показателей в тексте ----------
 # число: «1 500 000,00», «1500 000» (распознавание часто теряет пробел), «150000.00»
@@ -220,7 +218,7 @@ function Find([string]$text) {
     if ($flat -match '(?i)пролонгир|автоматически\s+продл|считается\s+продл\w*|продлевается\s+на\s+(?:тот\s+же|такой\s+же|каждый|следующ|аналогичн|один|1)') { $r['Пролонгация'] = 1 }
 
     # индексация, %
-    $m = [regex]::Match($flat, 'индексац\w*[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*%', $opt)
+    $m = [regex]::Match($flat, '(?:индекс(?:ац|ир)\w*|увеличива\w*\s+(?:арендн\w*\s+)?плат\w*|повыш\w*\s+(?:арендн\w*\s+)?плат\w*)[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент)', $opt)
     if ($m.Success) { $r['Индексация'] = ToNum $m.Groups[1].Value; $r['ЦитатаИндексация'] = Quote $flat $m }
 
     # плата против площадь × ставка
@@ -240,38 +238,290 @@ function Find([string]$text) {
     return $r
 }
 
+# ---------- текстовый слой PDF (договоры из Word/1С): точный текст без распознавания ----------
+$L1 = [Text.Encoding]::GetEncoding(28591)
+$RX_S = [Text.RegularExpressions.RegexOptions]::Singleline
+function Inflate([byte[]]$b) {
+    foreach ($skip in 2, 0) {
+        try {
+            if ($b.Length -le $skip) { continue }
+            $ms = New-Object IO.MemoryStream($b, $skip, $b.Length - $skip)
+            $ds = New-Object IO.Compression.DeflateStream($ms, [IO.Compression.CompressionMode]::Decompress)
+            $out = New-Object IO.MemoryStream
+            $ds.CopyTo($out)
+            $ds.Dispose()
+            if ($out.Length -gt 0) { return ,$out.ToArray() }
+        } catch { }
+    }
+    return ,([byte[]]@())
+}
+function A85([byte[]]$b) {
+    $t = $L1.GetString($b)
+    $e = $t.IndexOf('~>'); if ($e -ge 0) { $t = $t.Substring(0, $e) }
+    $t = $t -replace '\s', ''
+    if ($t.StartsWith('<~')) { $t = $t.Substring(2) }
+    $out = New-Object Collections.Generic.List[byte]
+    $grp = New-Object Collections.Generic.List[int]
+    foreach ($ch in $t.ToCharArray()) {
+        if ($ch -eq 'z' -and $grp.Count -eq 0) { 0..3 | ForEach-Object { $out.Add(0) }; continue }
+        $grp.Add([int]$ch - 33)
+        if ($grp.Count -eq 5) {
+            [uint64]$v = 0; foreach ($d in $grp) { $v = $v * 85 + $d }
+            $out.Add([byte](($v -shr 24) -band 255)); $out.Add([byte](($v -shr 16) -band 255)); $out.Add([byte](($v -shr 8) -band 255)); $out.Add([byte]($v -band 255))
+            $grp.Clear()
+        }
+    }
+    if ($grp.Count -gt 1) {
+        $n = $grp.Count; while ($grp.Count -lt 5) { $grp.Add(84) }
+        [uint64]$v = 0; foreach ($d in $grp) { $v = $v * 85 + $d }
+        $bytes = @([byte](($v -shr 24) -band 255), [byte](($v -shr 16) -band 255), [byte](($v -shr 8) -band 255), [byte]($v -band 255))
+        for ($i = 0; $i -lt $n - 1; $i++) { $out.Add($bytes[$i]) }
+    }
+    return ,$out.ToArray()
+}
+function StreamData([string]$body) {
+    $m = [regex]::Match($body, 'stream\r?\n')
+    if (-not $m.Success) { return '' }
+    $e = $body.LastIndexOf('endstream')
+    if ($e -lt $m.Index) { return '' }
+    $data = $body.Substring($m.Index + $m.Length, $e - $m.Index - $m.Length)
+    if ($data.EndsWith("`r`n")) { $data = $data.Substring(0, $data.Length - 2) } elseif ($data.EndsWith("`n")) { $data = $data.Substring(0, $data.Length - 1) }
+    $head = $body.Substring(0, $m.Index)
+    $b = $L1.GetBytes($data)
+    if ($head.Contains('/ASCII85Decode')) { $b = A85 $b }
+    if ($head.Contains('/FlateDecode')) { $b = Inflate $b }
+    elseif ($head -match '/Filter') { if (-not $head.Contains('/ASCII85Decode')) { return '' } }
+    return $L1.GetString($b)
+}
+function RefObj($objs, [string]$s) {
+    $m = [regex]::Match($s, '^\s*(\d+)\s+\d+\s+R')
+    if ($m.Success) { $o = $objs[[int]$m.Groups[1].Value]; if ($o -eq $null) { return '' }; return $o }
+    return $s
+}
+function HexToUni([string]$h) {
+    if ($h.Length % 2 -eq 1) { $h += '0' }
+    $bytes = New-Object byte[] ($h.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) }
+    if ($bytes.Length -eq 1) { return [string][char]$bytes[0] }
+    return [Text.Encoding]::BigEndianUnicode.GetString($bytes)
+}
+function ParseCMap([string]$text) {
+    $map = @{}; $width = 1
+    $m = [regex]::Match($text, 'begincodespacerange\s*<([0-9A-Fa-f]+)>')
+    if ($m.Success) { $width = [int]($m.Groups[1].Value.Length / 2) }
+    foreach ($blk in [regex]::Matches($text, 'beginbfchar(.*?)endbfchar', $RX_S)) {
+        foreach ($p in [regex]::Matches($blk.Groups[1].Value, '<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>')) {
+            $map[[Convert]::ToInt32($p.Groups[1].Value, 16)] = HexToUni $p.Groups[2].Value
+        }
+    }
+    foreach ($blk in [regex]::Matches($text, 'beginbfrange(.*?)endbfrange', $RX_S)) {
+        foreach ($p in [regex]::Matches($blk.Groups[1].Value, '<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(<[0-9A-Fa-f]+>|\[[^\]]*\])')) {
+            $lo = [Convert]::ToInt32($p.Groups[1].Value, 16); $hi = [Convert]::ToInt32($p.Groups[2].Value, 16)
+            $dst = $p.Groups[3].Value
+            if ($hi - $lo -gt 5000) { continue }
+            if ($dst.StartsWith('<')) {
+                $base = [Convert]::ToInt32($dst.Substring(1, $dst.Length - 2), 16)
+                for ($k = $lo; $k -le $hi; $k++) { $map[$k] = [string][char]($base + $k - $lo) }
+            } else {
+                $k = $lo
+                foreach ($h in [regex]::Matches($dst, '<([0-9A-Fa-f]+)>')) { $map[$k] = HexToUni $h.Groups[1].Value; $k++ }
+            }
+        }
+    }
+    return @{ Map = $map; Width = $width }
+}
+function DecodeStr([string]$s, $font) {
+    if ($font -eq $null -or $font.Map.Count -eq 0) { return $s }
+    $w = $font.Width; $sb = New-Object Text.StringBuilder
+    for ($i = 0; $i + $w -le $s.Length; $i += $w) {
+        $code = 0; for ($j = 0; $j -lt $w; $j++) { $code = $code * 256 + [int]$s[$i + $j] }
+        $u = $font.Map[$code]; if ($u -ne $null) { [void]$sb.Append($u) }
+    }
+    return $sb.ToString()
+}
+function Unescape([string]$s) {
+    return [regex]::Replace($s, '\\([0-7]{1,3}|[\s\S])', {
+            param($m)
+            $c = $m.Groups[1].Value
+            if ($c -match '^[0-7]+$') { return [string][char]([Convert]::ToInt32($c, 8) -band 255) }
+            switch ($c) { 'n' { return "`n" } 'r' { return "`r" } 't' { return "`t" } 'b' { return "`b" } 'f' { return "`f" } default { return $c } }
+        })
+}
+function PageFonts($objs, [string]$page) {
+    $fonts = @{}
+    $res = $page
+    $m = [regex]::Match($page, '/Resources\s*(\d+\s+\d+\s+R)')
+    if ($m.Success) { $res = RefObj $objs $m.Groups[1].Value }
+    $fd = $res
+    $m = [regex]::Match($res, '/Font\s*(\d+\s+\d+\s+R)')
+    if ($m.Success) { $fd = RefObj $objs $m.Groups[1].Value }
+    else { $m = [regex]::Match($res, '/Font\s*<<(.*?)>>', $RX_S); if ($m.Success) { $fd = $m.Groups[1].Value } }
+    foreach ($f in [regex]::Matches($fd, '/([^\s/<>\[\]()]+)\s+(\d+)\s+\d+\s+R')) {
+        $fo = $objs[[int]$f.Groups[2].Value]
+        if ($fo -eq $null -or ($fo -notmatch '/Font\b' -and $fo -notmatch '/BaseFont')) { continue }
+        $t = [regex]::Match($fo, '/ToUnicode\s+(\d+)\s+\d+\s+R')
+        if ($t.Success -and $objs[[int]$t.Groups[1].Value] -ne $null) { $fonts[$f.Groups[1].Value] = ParseCMap (StreamData $objs[[int]$t.Groups[1].Value]) }
+        else { $fonts[$f.Groups[1].Value] = $null }
+    }
+    return $fonts
+}
+$TOK = [regex]'\((?:\\[\s\S]|[^\\)])*\)|<[0-9A-Fa-f\s]*>|\[|\]|/[^\s/\[\]()<>]+|-?\d*\.?\d+|[A-Za-z''"*]+'
+function PageText($objs, [string]$page) {
+    $fonts = PageFonts $objs $page
+    $m = [regex]::Match($page, '/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)')
+    if (-not $m.Success) { return '' }
+    $content = New-Object Text.StringBuilder
+    foreach ($r in [regex]::Matches($m.Groups[1].Value, '(\d+)\s+\d+\s+R')) {
+        $o = $objs[[int]$r.Groups[1].Value]; if ($o -ne $null) { [void]$content.Append((StreamData $o)); [void]$content.Append("`n") }
+    }
+    $out = New-Object Text.StringBuilder
+    $font = $null
+    $stack = New-Object Collections.ArrayList
+    foreach ($tm in $TOK.Matches($content.ToString())) {
+        $t = $tm.Value
+        $c0 = $t[0]
+        if ($c0 -eq '(') { [void]$stack.Add(@('s', (Unescape $t.Substring(1, $t.Length - 2)))) }
+        elseif ($c0 -eq '<') {
+            $h = $t.Substring(1, $t.Length - 2) -replace '\s', ''
+            if ($h.Length % 2 -eq 1) { $h += '0' }
+            $sb2 = New-Object Text.StringBuilder
+            for ($i = 0; $i -lt $h.Length; $i += 2) { [void]$sb2.Append([char][Convert]::ToInt32($h.Substring($i, 2), 16)) }
+            [void]$stack.Add(@('s', $sb2.ToString()))
+        }
+        elseif ($t -eq '[') { [void]$stack.Add(@('[', $null)) }
+        elseif ($t -eq ']') {
+            $arr = New-Object Collections.ArrayList
+            while ($stack.Count -gt 0 -and $stack[$stack.Count - 1][0] -ne '[') { $arr.Insert(0, $stack[$stack.Count - 1]); $stack.RemoveAt($stack.Count - 1) }
+            if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }
+            [void]$stack.Add(@('a', $arr))
+        }
+        elseif ($c0 -eq '/') { [void]$stack.Add(@('n', $t.Substring(1))) }
+        elseif ($t -match '^-?\d*\.?\d+$') { [void]$stack.Add(@('d', [double]::Parse($t, [Globalization.CultureInfo]::InvariantCulture))) }
+        else {
+            switch -CaseSensitive ($t) {
+                'Tf' { foreach ($x in $stack) { if ($x[0] -eq 'n') { $font = $fonts[$x[1]] } } }
+                'Tj' { $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }
+                "'" { [void]$out.Append("`n"); $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }
+                '"' { [void]$out.Append("`n"); $last = $null; foreach ($x in $stack) { if ($x[0] -eq 's') { $last = $x[1] } }; if ($last -ne $null) { [void]$out.Append((DecodeStr $last $font)) } }
+                'TJ' {
+                    $arr = $null; foreach ($x in $stack) { if ($x[0] -eq 'a') { $arr = $x[1] } }
+                    if ($arr -ne $null) { foreach ($x in $arr) { if ($x[0] -eq 's') { [void]$out.Append((DecodeStr $x[1] $font)) } elseif ($x[0] -eq 'd' -and $x[1] -lt -180) { [void]$out.Append(' ') } } }
+                }
+                { $_ -eq 'Td' -or $_ -eq 'TD' } {
+                    $nums = @(); foreach ($x in $stack) { if ($x[0] -eq 'd') { $nums += $x[1] } }
+                    if ($nums.Count -ge 2 -and [Math]::Abs($nums[$nums.Count - 1]) -gt 0.5) { [void]$out.Append("`n") } else { [void]$out.Append(' ') }
+                }
+                { $_ -eq 'T*' -or $_ -eq 'Tm' -or $_ -eq 'ET' } { [void]$out.Append("`n") }
+            }
+            $stack.Clear()
+        }
+    }
+    return $out.ToString()
+}
+function PdfText([string]$path) {
+    $raw = $L1.GetString([IO.File]::ReadAllBytes($path))
+    $objs = @{}
+    foreach ($m in [regex]::Matches($raw, '(\d+)\s+\d+\s+obj\b(.*?)\bendobj', $RX_S)) { $objs[[int]$m.Groups[1].Value] = $m.Groups[2].Value }
+    # объекты внутри потоков объектов (PDF из Word 2010+)
+    foreach ($k in @($objs.Keys)) {
+        $body = $objs[$k]
+        if ($body -notmatch '/Type\s*/ObjStm') { continue }
+        $data = StreamData $body
+        $n = [regex]::Match($body, '/N\s+(\d+)'); $f = [regex]::Match($body, '/First\s+(\d+)')
+        if (-not $n.Success -or -not $f.Success -or $data.Length -eq 0) { continue }
+        $first = [int]$f.Groups[1].Value
+        $nums = @($data.Substring(0, [Math]::Min($first, $data.Length)).Trim() -split '\s+' | Where-Object { $_ -ne '' } | ForEach-Object { [int]$_ })
+        $cnt = [int]$n.Groups[1].Value
+        for ($i = 0; $i -lt $cnt -and 2 * $i + 1 -lt $nums.Count; $i++) {
+            $on = $nums[2 * $i]; $off = $nums[2 * $i + 1]
+            $end = $data.Length - $first
+            if (2 * $i + 3 -lt $nums.Count) { $end = $nums[2 * $i + 3] }
+            if ($first + $off -lt $data.Length -and -not $objs.ContainsKey($on)) { $objs[$on] = $data.Substring($first + $off, [Math]::Max(0, [Math]::Min($end, $data.Length - $first) - $off)) }
+        }
+    }
+    $sb = New-Object Text.StringBuilder
+    foreach ($k in ($objs.Keys | Sort-Object)) {
+        $body = $objs[$k]
+        if ($body -match '/Type\s*/Page\b(?!s)') { [void]$sb.AppendLine((PageText $objs $body)) }
+    }
+    return $sb.ToString()
+}
+function Cyrillic([string]$t) { return ([regex]::Matches($t, '[А-Яа-яЁё]')).Count }
+
+# ---------- исправление типовых ошибок распознавания в числах: «1О0» -> «100», «З» -> «3» ----------
+function FixOcrDigits([string]$t) {
+    return [regex]::Replace($t, '(?<![А-Яа-яA-Za-z])[\dОоOoЗз|lI]*\d[\dОоOoЗз|lI]*(?![А-Яа-яA-Za-z])', {
+            param($m)
+            $v = $m.Value
+            $v = $v -creplace '[ОоOo]', '0' -creplace '[Зз]', '3' -creplace '[|lI]', '1'
+            return $v
+        })
+}
+
+# ---------- распознавание страниц: половинками страницы — крупнее шрифт, точнее цифры ----------
+$maxDim = 2600
+try { $maxDim = [int][Windows.Media.Ocr.OcrEngine]::MaxImageDimension } catch { }
+function OcrRegion($page, [double]$y, [double]$h, [bool]$useRect) {
+    $W = [Math]::Min(2400.0, $maxDim)
+    $scale = [Math]::Min($W / [Math]::Max(1.0, $page.Size.Width), $maxDim / [Math]::Max(1.0, $h))
+    $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+    if ($useRect) { $opt.SourceRect = New-Object Windows.Foundation.Rect(0, $y, $page.Size.Width, $h) }
+    $opt.DestinationWidth = [uint32][Math]::Floor($page.Size.Width * $scale)
+    $opt.DestinationHeight = [uint32][Math]::Floor($h * $scale)
+    $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    AwaitAction ($page.RenderToStreamAsync($stream, $opt))
+    $stream.Seek([uint64]0)
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+    $sb = New-Object Text.StringBuilder
+    foreach ($line in $ocr.Lines) { [void]$sb.AppendLine($line.Text) }
+    $stream.Dispose()
+    return $sb.ToString()
+}
+$script:halves = $true
+
 # ---------- файлы ----------
 foreach ($pdf in Get-ChildItem -LiteralPath $Dir -Filter '*.pdf') {
     $res = [ordered]@{}
     try {
         $sf = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdf.FullName)) ([Windows.Storage.StorageFile])
         $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
-        $sb = New-Object System.Text.StringBuilder
-        $pages = [Math]::Min([int]$doc.PageCount, $MaxPages)
-        $watch = [Diagnostics.Stopwatch]::StartNew()
-        for ($i = 0; $i -lt $pages; $i++) {
-            if ($watch.Elapsed.TotalSeconds -gt $MaxSeconds) { $res['Обрезано'] = 'распознано ' + $i + ' стр. за отведённое время'; break }
-            $page = $doc.GetPage([uint32]$i)
-            $scale = [Math]::Min(2400.0 / [Math]::Max(1.0, $page.Size.Width), 3400.0 / [Math]::Max(1.0, $page.Size.Height))
-            $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions
-            $opt.DestinationWidth = [uint32][Math]::Floor($page.Size.Width * $scale)
-            $opt.DestinationHeight = [uint32][Math]::Floor($page.Size.Height * $scale)
-            $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-            AwaitAction ($page.RenderToStreamAsync($stream, $opt))
-            $stream.Seek([uint64]0)
-            $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-            $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-            $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-            foreach ($line in $ocr.Lines) { [void]$sb.AppendLine($line.Text) }
-            [void]$sb.AppendLine('')
-            $page.Dispose()
-            $stream.Dispose()
+        # 1) текстовый слой: если в PDF есть настоящий текст — он точнее любого распознавания
+        $text = ''
+        $source = ''
+        try { $text = PdfText $pdf.FullName } catch { $text = '' }
+        if ((Cyrillic $text) -ge 300) { $source = 'текст PDF' }
+        else {
+            # 2) скан — распознавание
+            if ($engine -eq $null) { throw $noOcr }
+            $sb = New-Object System.Text.StringBuilder
+            $pages = [Math]::Min([int]$doc.PageCount, $MaxPages)
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            for ($i = 0; $i -lt $pages; $i++) {
+                if ($watch.Elapsed.TotalSeconds -gt $MaxSeconds) { $res['Обрезано'] = 'распознано ' + $i + ' стр. за отведённое время'; break }
+                $page = $doc.GetPage([uint32]$i)
+                $H = $page.Size.Height
+                $done = $false
+                if ($script:halves) {
+                    try {
+                        [void]$sb.Append((OcrRegion $page 0 ($H * 0.53) $true))
+                        [void]$sb.Append((OcrRegion $page ($H * 0.47) ($H * 0.53) $true))
+                        $done = $true
+                    } catch { $script:halves = $false }
+                }
+                if (-not $done) { [void]$sb.Append((OcrRegion $page 0 $H $false)) }
+                [void]$sb.AppendLine('')
+                $page.Dispose()
+            }
+            $text = FixOcrDigits $sb.ToString()
+            $source = 'распознавание скана'
         }
-        $text = $sb.ToString()
         [IO.File]::WriteAllText($pdf.FullName + '.txt', $text, [Text.Encoding]::UTF8)
         $cut = $res['Обрезано']
         $res = Find $text
         if ($cut) { $res['Обрезано'] = $cut }
+        $res['Источник'] = $source
         $res['Страниц'] = [int]$doc.PageCount
         $res['Символов'] = $text.Length
     } catch {
