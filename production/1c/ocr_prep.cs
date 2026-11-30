@@ -129,7 +129,9 @@ public static class OcrPrep
                 if (g[(y * step) * w + x * step] < 110) { xs.Add(x); ys.Add(y); }
         if (xs.Count < 300) return 0;
         double best = -1, bestA = 0;
-        int bins = sh + sw + 2;
+        // при ±6° сдвиг по вертикали до 0,11 ширины: запас с обеих сторон
+        int off = (int)(0.11 * sw) + 1;
+        int bins = sh + 2 * off + 2;
         double[] prof = new double[bins];
         for (double a = -6.0; a <= 6.0001; a += 0.2)
         {
@@ -137,7 +139,7 @@ public static class OcrPrep
             Array.Clear(prof, 0, bins);
             for (int i = 0; i < xs.Count; i++)
             {
-                int k = (int)(ys[i] * c - xs[i] * s) + sw + 1;
+                int k = (int)(ys[i] * c - xs[i] * s) + off;
                 if (k >= 0 && k < bins) prof[k] += 1;
             }
             double sc = 0;
@@ -152,7 +154,7 @@ public static class OcrPrep
             Array.Clear(prof, 0, bins);
             for (int i = 0; i < xs.Count; i++)
             {
-                int k = (int)(ys[i] * c - xs[i] * s) + sw + 1;
+                int k = (int)(ys[i] * c - xs[i] * s) + off;
                 if (k >= 0 && k < bins) prof[k] += 1;
             }
             double sc = 0;

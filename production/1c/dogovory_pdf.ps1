@@ -102,16 +102,19 @@ function Quote([string]$flat, $m) {
     $b = [Math]::Min($flat.Length, $m.Index + $m.Length + 40)
     return ('…' + $flat.Substring($a, $b - $a).Trim() + '…')
 }
+# числа: «150.000,00» -> «150 000,00» (точка как разделитель тысяч), «1 500 000-00» -> «1 500 000,00»
+function NormNums([string]$t) {
+    $t = [regex]::Replace($t, '(?<![\d.,])(\d{1,3})\.(\d{3})(?:\.(\d{3}))?,(\d{2})(?![\d])', { param($m) $v = $m.Groups[1].Value + ' ' + $m.Groups[2].Value; if ($m.Groups[3].Success) { $v += ' ' + $m.Groups[3].Value }; return $v + ',' + $m.Groups[4].Value })
+    $t = [regex]::Replace($t, '(\d)-(\d{2})(?=\s*(?:\(|руб|р\.|₽|\||$))', '$1,$2')
+    return $t
+}
 # приведение текста к единому виду перед поиском
 function Normalize([string]$t) {
     $t = $t -replace [char]0x00AD, ''                                   # мягкий перенос
     $t = [regex]::Replace($t, '([А-Яа-яЁё])-\s*\r?\n\s*([а-яё])', '$1$2')  # перенос слова по слогам
-    $t = $t -replace '[“”„‟]', '"' -replace '[‘’‚‛]', "'" -replace '[–—―−]', '-'
+    $t = $t -replace '[“”„‟]', '"' -replace '[\u2018\u2019\u201A\u201B]', "'" -replace '[–—―−]', '-'
     $t = $t -replace '\s+', ' '
-    # «150.000,00» -> «150 000,00» (точка как разделитель тысяч)
-    $t = [regex]::Replace($t, '(?<![\d.,])(\d{1,3})\.(\d{3})(?:\.(\d{3}))?,(\d{2})(?![\d])', { param($m) $v = $m.Groups[1].Value + ' ' + $m.Groups[2].Value; if ($m.Groups[3].Success) { $v += ' ' + $m.Groups[3].Value }; return $v + ',' + $m.Groups[4].Value })
-    # «1 500 000-00» -> «1 500 000,00»
-    $t = [regex]::Replace($t, '(\d)-(\d{2})(?=\s*(?:\(|руб|р\.|₽))', '$1,$2')
+    $t = NormNums $t
     return $t
 }
 # ---------- таблица спецификации: строки « | »-ячеек после шапки «наименование / кол-во / цена / сумма / срок» ----------
@@ -157,16 +160,20 @@ function SpecItems([string]$text) {
     }
     if ($start -lt 0) { return , $res }
     $miss = 0
+    $prevLine = ''
     for ($j = $start; $j -lt $lines.Count; $j++) {
-        $line = $lines[$j].Trim()
+        $line = (NormNums $lines[$j]).Trim()
         if ($line -eq '') { continue }
+        # та же строка второй раз — стык половинок страницы при распознавании
+        if ($line -eq $prevLine) { continue }
+        $prevLine = $line
         if ($line -match '^(?i)(итого|всего|сумма\s+ндс|в\s+т\.?\s*ч|ндс\s*\(|без\s+ндс)') { break }
         $cells = @($line -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
         # соседние числовые ячейки, склеенные в одну («1 500,00 180 000,00») — разделяем
         $exp = New-Object Collections.ArrayList
         foreach ($cl in $cells) {
             if ($cl -match '^[\d\s\u00a0.,]+$') {
-                $parts = [regex]::Matches($cl, '\d{1,3}(?:[ \u00a0]\d{3})*(?:[.,]\d{1,4})?|\d+(?:[.,]\d{1,4})?')
+                $parts = [regex]::Matches($cl, '\d{1,3}(?:[ \u00a0]\d{3})+(?:[.,]\d{1,4})?|\d+(?:[.,]\d{1,4})?')
                 if ($parts.Count -gt 1) { foreach ($x in $parts) { [void]$exp.Add($x.Value) }; continue }
             }
             [void]$exp.Add($cl)
@@ -194,12 +201,17 @@ function SpecItems([string]$text) {
         }
         if ($nums.Count -eq 0 -and $name -ne '' -and $res.Count -gt 0 -and $term -eq $null) { $res[$res.Count - 1].Name += ' ' + $name; continue }
         if ($nums.Count -eq 0) { continue }
+        # строка с номерами столбцов «1 | 2 | 3 | 4 | 5» — не позиция
+        if ($name -eq '' -and $term -eq $null) {
+            $small = $true; foreach ($v in $nums) { if ($v -ne [Math]::Floor($v) -or $v -gt 30) { $small = $false } }
+            if ($small) { continue }
+        }
         $qty = $null; $price = $null; $sum = $null
         # количество × цена = сумма: тройка чисел по порядку столбцов
         for ($a = 0; $a -lt $nums.Count -and $sum -eq $null; $a++) {
             for ($b = $a + 1; $b -lt $nums.Count -and $sum -eq $null; $b++) {
                 for ($d = $b + 1; $d -lt $nums.Count -and $sum -eq $null; $d++) {
-                    if ([Math]::Abs($nums[$a] * $nums[$b] - $nums[$d]) -le [Math]::Max(0.02 * $nums[$d], 1)) { $qty = $nums[$a]; $price = $nums[$b]; $sum = $nums[$d] }
+                    if ([Math]::Abs($nums[$a] * $nums[$b] - $nums[$d]) -le [Math]::Max(0.005 * $nums[$d], 0.05)) { $qty = $nums[$a]; $price = $nums[$b]; $sum = $nums[$d] }
                 }
             }
         }
@@ -537,10 +549,10 @@ function Find([string]$text) {
         $r['Позиции'] = ($lines -join "`n")
         $r['ПозицийНайдено'] = $items.Count
         $r['СуммаПозиций'] = [Math]::Round($sumRows, 2)
-        if (-not $r.Contains('СуммаСпецификации') -and $sumRows -gt 0) {
+        if (-not $r['СуммаСпецификации'] -and $sumRows -gt 0) {
             $r['СуммаСпецификации'] = [Math]::Round($sumRows, 2); $r['ЦитатаСумма'] = 'сумма строк таблицы (' + $items.Count + ' поз.)'
         }
-        if (-not $r.Contains('СрокПоставкиДо') -and -not $r.Contains('СрокДней')) {
+        if (-not $r['СрокПоставкиДо'] -and -not $r['СрокДней']) {
             if ($maxDate) { $r['СрокПоставкиДо'] = $maxDate; $r['ЦитатаСрокПоставки'] = 'из столбца «срок» таблицы — самый поздний' }
             elseif ($maxDays -gt 0) { $r['СрокДней'] = $maxDays; $r['ТипДней'] = $daysType; $r['ЦитатаСрокПоставки'] = 'из столбца «срок» таблицы — самый долгий' }
         }
@@ -714,7 +726,7 @@ function PageText($objs, [string]$page) {
         $txt = DecodeStr $raw $font
         if ([string]::IsNullOrEmpty($txt)) { return }
         $p0 = MatMul $tm $ctm
-        $w = $txt.Length * 0.5 * $fs
+        $w = $txt.Length * 0.55 * $fs
         $script:tmNext = MatMul @(1.0, 0.0, 0.0, 1.0, $w, 0.0) $tm
         $p1 = MatMul $script:tmNext $ctm
         $size = [Math]::Max(1.0, $fs * [Math]::Sqrt($p0[2] * $p0[2] + $p0[3] * $p0[3]))
@@ -781,7 +793,7 @@ function PageText($objs, [string]$page) {
             $stack.Clear()
         }
     }
-    return Layout $items 1.2
+    return Layout $items 1.5
 }
 function PdfText([string]$path) {
     $raw = $L1.GetString([IO.File]::ReadAllBytes($path))
@@ -910,7 +922,7 @@ $script:prepInfo = ''
 function TextGood([string]$t) { return ([regex]::Matches($t, '(?<![\wА-Яа-яЁё])[А-Яа-яЁё]*[аеёиоуыэюяАЕЁИОУЫЭЮЯ][А-Яа-яЁё]+(?![\wА-Яа-яЁё])')).Count }
 function TextBad([string]$t) {
     $mixed = ([regex]::Matches($t, '(?=[\wА-Яа-яЁё]*[А-Яа-яЁё])(?=[\wА-Яа-яЁё]*[A-Za-z])[\wА-Яа-яЁё]{2,}')).Count
-    $junk = ([regex]::Matches($t, '[^\w\sА-Яа-яЁё.,;:!?()«»„“”‘’"''№%/\\\-–—+=*<>\[\]§@&#$°²³×·…|]')).Count
+    $junk = ([regex]::Matches($t, '[^\w\sА-Яа-яЁё.,;:!?()«»„“”\u2018\u2019"''№%/\\\-–—+=*<>\[\]§@&#$°²³×·…|]')).Count
     return $mixed + $junk
 }
 function TextScore([string]$t) { return (TextGood $t) + 0.5 * ([regex]::Matches($t, '\d+')).Count - 2 * (TextBad $t) }
@@ -922,10 +934,18 @@ function OcrSoftware($ras) {
     $ocr = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
     # слова с положением: строки и ячейки таблиц собираются по координатам, а не в порядке, в каком их выдало распознавание
     $items = New-Object Collections.ArrayList
+    # строку берём такой, как её собрало распознавание (при перекосе слова соседних строк не смешиваются):
+    # у всех слов строки одна высота Y — середина строки; ячейки делятся по промежуткам между словами
     foreach ($line in $ocr.Lines) {
+        $ys = @(); $hs = @()
+        foreach ($w in $line.Words) { $ys += ($w.BoundingRect.Y + $w.BoundingRect.Height / 2); $hs += $w.BoundingRect.Height }
+        if ($ys.Count -eq 0) { continue }
+        $ys = @($ys | Sort-Object); $hs = @($hs | Sort-Object)
+        $lineY = $ys[[int][Math]::Floor($ys.Count / 2)]
+        $lineH = [Math]::Max(4.0, $hs[[int][Math]::Floor($hs.Count / 2)])
         foreach ($w in $line.Words) {
             $b = $w.BoundingRect
-            [void]$items.Add([pscustomobject]@{ X = $b.X; X2 = $b.X + $b.Width; Y = $b.Y + $b.Height / 2; S = [Math]::Max(4.0, $b.Height); T = $w.Text; Sp = $true })
+            [void]$items.Add([pscustomobject]@{ X = $b.X; X2 = $b.X + $b.Width; Y = $lineY; S = $lineH; T = $w.Text; Sp = $true })
         }
     }
     return Layout $items 1.5
@@ -970,6 +990,23 @@ function OcrBest([byte[]]$png) {
     $script:variants['исходный']++
     return OcrBytes $png
 }
+# две половины страницы перекрываются на 6 %: строки, попавшие в обе, оставляем один раз
+function JoinHalves([string]$top, [string]$bottom) {
+    $a = @($top -split "\r?\n" | Where-Object { $_.Trim() -ne '' })
+    $b = @($bottom -split "\r?\n" | Where-Object { $_.Trim() -ne '' })
+    $skip = 0
+    for ($k = [Math]::Min(8, [Math]::Min($a.Count, $b.Count)); $k -ge 1 -and $skip -eq 0; $k--) {
+        $same = $true
+        for ($i = 0; $i -lt $k; $i++) { if ($a[$a.Count - $k + $i].Trim() -ne $b[$i].Trim()) { $same = $false; break } }
+        if ($same) { $skip = $k }
+    }
+    # строка на самом срезе бывает распознана по-разному — первую строку низа, совпадающую с одной из последних строк верха, тоже убираем
+    if ($skip -eq 0 -and $b.Count -gt 0) {
+        for ($i = [Math]::Max(0, $a.Count - 4); $i -lt $a.Count; $i++) { if ($a[$i].Trim() -eq $b[0].Trim()) { $skip = 1 } }
+    }
+    $rest = @(); if ($b.Count -gt $skip) { $rest = $b[$skip..($b.Count - 1)] }
+    return (($a + $rest) -join "`r`n") + "`r`n"
+}
 function OcrRegion($page, [double]$y, [double]$h, [bool]$useRect) {
     $W = [Math]::Min(2400.0, $maxDim)
     $scale = [Math]::Min($W / [Math]::Max(1.0, $page.Size.Width), $maxDim / [Math]::Max(1.0, $h))
@@ -1013,10 +1050,22 @@ function ImageText([string]$path) {
             if ($total -gt 1) { [void]$img.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Page, $i) }
             $bmp = New-Object Drawing.Bitmap($img)
             try {
+                # фото с телефона: поворот из EXIF (0x0112)
+                if ($total -eq 1) {
+                    try {
+                        if ($img.PropertyIdList -contains 0x0112) {
+                            $o = [int]$img.GetPropertyItem(0x0112).Value[0]
+                            if ($o -eq 3) { $bmp.RotateFlip([Drawing.RotateFlipType]::Rotate180FlipNone) }
+                            elseif ($o -eq 6) { $bmp.RotateFlip([Drawing.RotateFlipType]::Rotate90FlipNone) }
+                            elseif ($o -eq 8) { $bmp.RotateFlip([Drawing.RotateFlipType]::Rotate270FlipNone) }
+                        }
+                    } catch { }
+                }
                 $W = $bmp.Width; $H = $bmp.Height
                 if ($H -gt 1.2 * $W) {
-                    [void]$sb.Append((OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, 0, $W, [int]($H * 0.53))))))
-                    [void]$sb.Append((OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, [int]($H * 0.47), $W, ($H - [int]($H * 0.47)))))))
+                    $top = OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, 0, $W, [int]($H * 0.53))))
+                    $bottom = OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, [int]($H * 0.47), $W, ($H - [int]($H * 0.47)))))
+                    [void]$sb.Append((JoinHalves $top $bottom))
                 } else {
                     [void]$sb.Append((OcrBest (ScaledPng $bmp (New-Object Drawing.Rectangle(0, 0, $W, $H)))))
                 }
@@ -1066,8 +1115,9 @@ foreach ($file in @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $EXTS
                     $done = $false
                     if ($script:halves) {
                         try {
-                            [void]$sb.Append((OcrRegion $page 0 ($H * 0.53) $true))
-                            [void]$sb.Append((OcrRegion $page ($H * 0.47) ($H * 0.53) $true))
+                            $top = OcrRegion $page 0 ($H * 0.53) $true
+                            $bottom = OcrRegion $page ($H * 0.47) ($H * 0.53) $true
+                            [void]$sb.Append((JoinHalves $top $bottom))
                             $done = $true
                         } catch { $script:halves = $false }
                     }
