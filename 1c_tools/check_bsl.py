@@ -510,6 +510,32 @@ def check_file(path: Path):
             if name in numeric or name.endswith(".Количество()"):
                 add(n, f"число «{name}» складывается со строкой — 1С выдаст «Преобразование значения к типу Число»; оберните в Формат()")
 
+    # переменная используется раньше, чем ей впервые присвоено значение (1С: «Переменная не определена» при компиляции)
+    start = None
+    params = set()
+    first_assign = {}
+    uses = []
+    def check_method():
+        for n, name in uses:
+            if name in first_assign and first_assign[name] > n and name not in params:
+                add(n, f"переменная «{name}» используется до первого присваивания (строка {first_assign[name]}) — 1С: «Переменная не определена»")
+    for n, line in enumerate(lines, 1):
+        m = re.match(r"\s*(?:Асинх\s+)?(?:Процедура|Функция)\s+[\wА-Яа-яЁё]+\s*\(([^)]*)", line)
+        if m:
+            check_method()
+            params = {re.sub(r"^\s*Знач\s+", "", p_).split("=")[0].strip() for p_ in m.group(1).split(",")}
+            first_assign, uses = {}, []
+            continue
+        if re.match(r"\s*Конец(Процедуры|Функции)\b", line):
+            check_method()
+            first_assign, uses, params = {}, [], set()
+            continue
+        for a in re.finditer(r"(?:^\s*|Для\s+Каждого\s+|Для\s+)([\wА-Яа-яЁё]+)\s*(?:=(?!=)|\s+Из\b)", line):
+            first_assign.setdefault(a.group(1), n)
+        for u in re.finditer(r"(?<![.\wА-Яа-яЁё&])([\wА-Яа-яЁё]+)\s*[.\[]", line):
+            uses.append((n, u.group(1)))
+    check_method()
+
     # вызовы несуществующих процедур этого модуля: только для имён, похожих на локальные
     # (с суффиксами НаСервере/НаКлиенте/Завершение или начинающихся с глагола, объявленного рядом)
     for n, line in enumerate(lines, 1):
