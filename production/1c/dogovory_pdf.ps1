@@ -229,11 +229,62 @@ function SpecItems([string]$text) {
     }
     return , $res
 }
+# ---------- разделы договора: число оценивается по тому, в каком разделе оно стоит ----------
+# «1. Предмет договора», «3. АРЕНДНАЯ ПЛАТА», «Ответственность сторон», «Приложение № 1» и т. п.
+$SECT_WORDS = 'ПРЕДМЕТ|Предмет|ОБЩИ|Общи|СРОК|Срок|АРЕНДН|Арендн|РАЗМЕР|Размер|ПОРЯДОК|Порядок|СТОИМОСТ|Стоимост|ЦЕН|Цен|ПЛАТ|Плат|РАСЧ|Расч|ОТВЕТСТВЕН|Ответствен|ПРАВА|Права|ОБЯЗАН|Обязан|ОБЕСПЕЧ|Обеспеч|ГАРАНТ|Гарант|ФОРС|Форс|ОБСТОЯТЕЛЬСТВ|Обстоятельств|РАСТОРЖ|Расторж|ИЗМЕНЕН|Изменен|ПРОЧИ|Прочи|ЗАКЛЮЧИТ|Заключит|РЕКВИЗИТ|Реквизит|АДРЕС|Адрес|ОСОБ|Особ|УСЛОВИ|Услови|СПОР|Спор|КОНФИДЕНЦ|Конфиденц|ПЕРЕДАЧ|Передач|ВОЗВРАТ|Возврат|УЛУЧШЕН|Улучшен|СТРАХОВ|Страхов|СУБАРЕНД|Субаренд|ПОДПИС|Подпис|ЭКСПЛУАТАЦ|Эксплуатац|КОММУНАЛ|Коммунал'
+$SECT_CAPS = 'ПРЕДМЕТ ДОГОВОРА|СРОК АРЕНДЫ|СРОК ДЕЙСТВИЯ ДОГОВОРА|СРОК ДОГОВОРА|АРЕНДНАЯ ПЛАТА|РАЗМЕР АРЕНДНОЙ ПЛАТЫ|ПОРЯДОК РАСЧ[ЕЁ]ТОВ|ПЛАТЕЖИ И РАСЧ[ЕЁ]ТЫ|ОТВЕТСТВЕННОСТЬ СТОРОН|ПРАВА И ОБЯЗАННОСТИ|ОБЕСПЕЧИТЕЛЬНЫЙ ПЛАТ[ЕЁ]Ж|ФОРС-МАЖОР|ОБСТОЯТЕЛЬСТВА НЕПРЕОДОЛИМОЙ СИЛЫ|ИЗМЕНЕНИЕ И РАСТОРЖЕНИЕ|РАСТОРЖЕНИЕ ДОГОВОРА|ПРОЧИЕ УСЛОВИЯ|ЗАКЛЮЧИТЕЛЬНЫЕ ПОЛОЖЕНИЯ|РЕКВИЗИТЫ|АДРЕСА И РЕКВИЗИТЫ|АКТ ПРИ[ЕЁ]МА|РАСЧ[ЕЁ]Т АРЕНДНОЙ ПЛАТЫ'
+function SectionKind([string]$title) {
+    $t = $title.ToLower().Trim()
+    if ($t -match '^(?:приложени|акт\s|акт$|расч[её]т\s+аренд)') { return 'приложение' }
+    if ($t -match 'ответствен|штраф|неустойк') { return 'ответственность' }
+    if ($t -match 'обеспеч|гарант') { return 'обеспечение' }
+    if ($t -match 'реквизит|адрес|подпис') { return 'реквизиты' }
+    if ($t -match '^срок|срок\w*\s+(?:аренд|действ|договор)') { return 'срок' }
+    if ($t -match 'коммунал|эксплуатац') { return 'обязанности' }
+    if ($t -match 'аренд\w*\s+плат|размер|стоимост|цен|плат|расч[её]т') { return 'плата' }
+    if ($t -match 'предмет|общ') { return 'предмет' }
+    if ($t -match 'прав|обязан|передач|возврат|улучшен|субаренд|страхов') { return 'обязанности' }
+    return 'прочее'
+}
+function Sections([string]$flat) {
+    $list = New-Object Collections.ArrayList
+    [void]$list.Add([pscustomobject]@{ Start = 0; Kind = 'преамбула'; Title = 'начало договора' })
+    foreach ($m in [regex]::Matches($flat, '(?<![\d.,])([1-9]\d?)\.\s{0,3}((?:' + $SECT_WORDS + ')[^.;:]{0,70})')) {
+        $title = ($m.Groups[2].Value -replace '\s+\d+$', '').Trim()
+        [void]$list.Add([pscustomobject]@{ Start = $m.Index; Kind = (SectionKind $title); Title = ($m.Groups[1].Value + '. ' + $title) })
+    }
+    foreach ($m in [regex]::Matches($flat, '(?<![А-ЯЁA-Za-zа-яё])(?:' + $SECT_CAPS + ')')) {
+        [void]$list.Add([pscustomobject]@{ Start = $m.Index; Kind = (SectionKind $m.Value); Title = $m.Value })
+    }
+    foreach ($m in [regex]::Matches($flat, '(?<![а-яёА-ЯЁ])(?:Приложение|ПРИЛОЖЕНИЕ)\s*№\s*\d+[^.]{0,60}')) {
+        [void]$list.Add([pscustomobject]@{ Start = $m.Index; Kind = 'приложение'; Title = $m.Value.Trim() })
+    }
+    return , @($list | Sort-Object Start)
+}
+function SectionAt($secs, [int]$idx) {
+    $k = $secs[0]
+    foreach ($x in $secs) { if ($x.Start -le $idx) { $k = $x } else { break } }
+    return $k
+}
+# цитата с разделом, откуда взято число
+function QuoteS([string]$flat, $m, $secs) {
+    $sec = SectionAt $secs $m.Index
+    $t = $sec.Title; if ($t.Length -gt 45) { $t = $t.Substring(0, 45) + '…' }
+    return '[' + $t + '] ' + (Quote $flat $m)
+}
+# поправка к оценке по разделу: площадь — из предмета договора и акта; плата — из раздела об арендной плате и расчёта в приложении
+$AREA_BONUS = @{ 'предмет' = 3; 'приложение' = 2; 'преамбула' = 1; 'плата' = 0; 'срок' = -1; 'обязанности' = -2; 'обеспечение' = -6; 'ответственность' = -6; 'прочее' = -4; 'реквизиты' = -8 }
+$MONEY_BONUS = @{ 'плата' = 4; 'приложение' = 2; 'предмет' = 1; 'преамбула' = 0; 'срок' = -1; 'обязанности' = -4; 'обеспечение' = -10; 'ответственность' = -10; 'прочее' = -6; 'реквизиты' = -10 }
+$NO_TERM = @('плата', 'обязанности', 'обеспечение', 'ответственность', 'реквизиты')
+
 function Find([string]$text) {
     $r = [ordered]@{}
     # для поиска показателей — сплошной текст (границы ячеек « | » нужны только разбору таблицы позиций)
     $flat = Normalize ($text -replace ' \| ', ' ')
     $opt = [Text.RegularExpressions.RegexOptions]::IgnoreCase
+    $secs = Sections $flat
+    $titles = @(); foreach ($x in $secs) { if ($x.Start -gt 0 -and $titles -notcontains $x.Title) { $titles += $x.Title } }
+    if ($titles.Count -gt 0) { $t = $titles -join '; '; if ($t.Length -gt 400) { $t = $t.Substring(0, 400) + '…' }; $r['Разделы'] = $t }
 
     # номер и дата договора
     $m = [regex]::Match($flat, 'договор\w*(?:\s+аренды)?[^№]{0,60}№\s*([\w\-/.]+)', $opt)
@@ -273,11 +324,13 @@ function Find([string]$text) {
         # номер ближайшего перед площадью помещения (последнее упоминание)
         $nums = [regex]::Matches($near, '(?:помещени\w*|комнат\w*|кабинет\w*|бокс\w*|секци\w*)\s*(?:№|n\b|номер)\s*([\w\-/]+)')
         if ($kind -eq '' -and $nums.Count -gt 0) { $kind = 'помещение ' + $nums[$nums.Count - 1].Groups[1].Value }
+        # раздел договора: площадь из «Предмета» и акта приёма-передачи — да; из «Ответственности», реквизитов — нет
+        $score += $AREA_BONUS[(SectionAt $secs $m.Index).Kind]
         [void]$areas.Add([pscustomobject]@{ M = $m; Val = $val; Score = $score; Index = $m.Index; Kind = $kind })
     }
     $best = $null
     foreach ($a in $areas) { if ($best -eq $null -or $a.Score -gt $best.Score) { $best = $a } }
-    if ($best -ne $null -and $best.Score -ge 2) { $r['Площадь'] = $best.Val; $r['ЦитатаПлощадь'] = Quote $flat $best.M }
+    if ($best -ne $null -and $best.Score -ge 2) { $r['Площадь'] = $best.Val; $r['ЦитатаПлощадь'] = QuoteS $flat $best.M $secs }
     # несколько разных помещений по номерам и нет итоговой площади — складываем
     if ($best -ne $null -and $best.Kind -ne 'итог') {
         $rooms = @{}
@@ -295,6 +348,7 @@ function Find([string]$text) {
     $MONEY = $NUM + '\s*(?:\(([^)]{2,250})\)\s*)?' + $RUB + '(?:\s*\d{1,2}\s*коп\w*\.?)?(?:\s*\(([^)]{2,200})\))?'
     $BAD = 'обеспечител|залог|гарантийн|депозит|штраф|пени|неустойк|коммунал|возмещ|переменн|электроэнерг|водоснабж|теплоснабж|страхов|госпошлин|задат|эксплуатацион|парков'
     $bestRate = $null; $bestTotal = $null
+    $totals = New-Object Collections.ArrayList
     foreach ($m in [regex]::Matches($flat, $MONEY, $opt)) {
         $val = ToNum $m.Groups[1].Value
         if ($val -eq $null -or $val -le 0) { continue }
@@ -317,29 +371,60 @@ function Find([string]$text) {
         if ($before -match 'арендн\w*\s+плат|плат\w*\s+за\s+(?:аренд|пользован|помещени)|ставк|стоимост\w*\s+аренд|размер\w*\s+(?:арендн|плат)') { $score += 3 }
         if ($perMonth) { $score += 2 }
         if ($perYear) { $score += 1 }
-        if ($near -match $BAD) { $score -= 10 }
+        # свой пункт договора: слова из предыдущего пункта («…в первый месяц 50 000 руб. 3.2. Арендная плата …») не в счёт
+        $nS = [Math]::Max(0, $m.Index - 90)
+        $nearO = $flat.Substring($nS, $m.Index - $nS)
+        $bounds = [regex]::Matches($nearO, '(?:\.\s+(?=\d{1,2}\.\d)|;|\.\s+(?=[А-ЯЁ]))')
+        $clause = $nearO
+        if ($bounds.Count -gt 0) { $lb = $bounds[$bounds.Count - 1]; $clause = $nearO.Substring($lb.Index + $lb.Length) }
+        $clause = $clause.ToLower()
+        if ($clause -match $BAD) { $score -= 10 }
+        # раздел договора: «Арендная плата» и расчёт в приложении — да; «Ответственность» (штрафы, пени), обеспечительный платёж — нет
+        $score += $MONEY_BONUS[(SectionAt $secs $m.Index).Kind]
+        # арендные каникулы и льготный первый месяц — не обычная плата
+        if ($clause -match 'каникул|льготн|перв\w*\s+(?:\d+\s+|\w+\s+)?месяц|скидк') { $score -= 6 }
+        # ступенчатая плата: «с 01.01.2027 — 110 000 руб.»
+        $from = ''
+        $fm = [regex]::Match($clause, '(?:(?<![а-яё])с|начиная\s+с|в\s+период\s+с|за\s+период\s+с)\s+' + $DATE + '[^\d]{0,90}$', $opt)
+        if ($fm.Success) { $from = ToDate $fm.Groups[1].Value $fm.Groups[2].Value $fm.Groups[3].Value }
         $vat = ''
         $tail = ($after + ' ' + $near)
         if ($tail -match 'в\s*т(?:ом)?\.?\s*ч(?:исле)?\.?\s*ндс|включая\s+ндс|с\s+учет\w*\s+ндс|с\s+учёт\w*\s+ндс|с\s+ндс') { $vat = 'с НДС' }
         elseif ($tail -match 'кроме\s+того\s+ндс|плюс\s+ндс|сверх\s+(?:того\s+)?ндс|ндс\s+начисляется\s+(?:дополнительно|сверх)|без\s+(?:учет\w*\s+|учёт\w*\s+)?ндс') { $vat = 'без НДС' }
         elseif ($tail -match 'ндс\s+не\s+облага|не\s+облага\w*\s+ндс|без\s+ндс\s+в\s+связи|упрощенн') { $vat = 'не облагается' }
-        $c = [pscustomobject]@{ M = $m; Val = $val; Score = $score; Year = $perYear; Vat = $vat; Words = $viaWords }
-        if ($perM2) { if ($bestRate -eq $null -or $c.Score -gt $bestRate.Score) { $bestRate = $c } }
+        $c = [pscustomobject]@{ M = $m; Val = $val; Score = $score; Year = $perYear; Vat = $vat; Words = $viaWords; From = $from; PerM2 = $perM2 }
+        [void]$totals.Add($c)
+    }
+    # ступенчатая плата: из нескольких сумм «с <даты>» берём действующую сейчас (самая поздняя дата не позже сегодняшней)
+    $today = (Get-Date).ToString('yyyy-MM-dd')
+    $step = ''
+    foreach ($isRate in $true, $false) {
+        $dated = @($totals | Where-Object { $_.PerM2 -eq $isRate -and $_.From -and $_.Score -ge 2 })
+        if ($dated.Count -ge 2) {
+            $cur = $null
+            foreach ($c in $dated) { if ($c.From -le $today -and ($cur -eq $null -or $c.From -gt $cur.From)) { $cur = $c } }
+            if ($cur -ne $null) { $cur.Score += 3; $step = 'ступенчатая плата: взята действующая с ' + $cur.From }
+            foreach ($c in $dated) { if ($c.From -gt $today) { $c.Score -= 5 } }
+        }
+    }
+    foreach ($c in $totals) {
+        if ($c.PerM2) { if ($bestRate -eq $null -or $c.Score -gt $bestRate.Score) { $bestRate = $c } }
         else { if ($bestTotal -eq $null -or $c.Score -gt $bestTotal.Score) { $bestTotal = $c } }
     }
     if ($bestRate -ne $null -and $bestRate.Score -gt -5) {
         $r['Ставка'] = $bestRate.Val
         if ($bestRate.Year) { $r['Ставка'] = [Math]::Round($bestRate.Val / 12, 2); $r['Проверить'] = 'ставка в договоре за год — пересчитана в месяц' }
-        $r['ЦитатаСтавка'] = Quote $flat $bestRate.M
+        $r['ЦитатаСтавка'] = QuoteS $flat $bestRate.M $secs
         if ($bestRate.Vat -ne '') { $r['НДСставки'] = $bestRate.Vat }
     }
     if ($bestTotal -ne $null -and $bestTotal.Score -ge 2) {
         $r['ВМесяц'] = $bestTotal.Val
         if ($bestTotal.Year) { $r['ВМесяц'] = [Math]::Round($bestTotal.Val / 12, 2); $r['Проверить'] = 'плата в договоре за год — пересчитана в месяц' }
-        $r['ЦитатаВМесяц'] = Quote $flat $bestTotal.M
+        $r['ЦитатаВМесяц'] = QuoteS $flat $bestTotal.M $secs
         if ($bestTotal.Vat -ne '') { $r['НДС'] = $bestTotal.Vat }
         if ($bestTotal.Words) { $r['Проверить'] = 'плата взята по сумме прописью (цифры распознаны иначе)' }
     }
+    if ($step -and -not $r.Contains('Проверить')) { $r['Проверить'] = $step }
     if (-not $r.Contains('НДС') -and $r.Contains('НДСставки')) { $r['НДС'] = $r['НДСставки'] }
     if (-not $r.Contains('НДС')) {
         if ($flat -match '(?i)ндс\s+не\s+облага|не\s+облага\w*\s+ндс|упрощенн\w*\s+систем') { $r['НДС'] = 'не облагается' }
@@ -355,8 +440,12 @@ function Find([string]$text) {
             '(срок\w*\s+(?:аренды|действия|договора)[^;]{0,200}?)(?<![а-яё])(?:по|до)\s+' + $DATE,
             '(действ\w*[^;.]{0,60}?)(?<![а-яё])(?:по|до)\s+' + $DATE,
             '((?<![а-яё])с\s+' + $DATE + '\s*(?:г\.?|года)?\s*)(?:по|до)\s+' + $DATE)) {
-        $m = [regex]::Match($flat, $pat, $opt)
-        if ($m.Success) { $srok = $m; break }
+        foreach ($m in [regex]::Matches($flat, $pat, $opt)) {
+            # срок аренды не берём из разделов об оплате, ответственности, обязанностях, обеспечении
+            if ($NO_TERM -contains (SectionAt $secs $m.Index).Kind) { continue }
+            $srok = $m; break
+        }
+        if ($srok -ne $null) { break }
     }
     if ($srok -ne $null) {
         $g = $srok.Groups
@@ -364,11 +453,14 @@ function Find([string]$text) {
             $r['ДатаНачала'] = ToDate $g[2].Value $g[3].Value $g[4].Value
             $r['СрокДо'] = ToDate $g[5].Value $g[6].Value $g[7].Value
         } else { $r['СрокДо'] = ToDate $g[2].Value $g[3].Value $g[4].Value }
-        $r['ЦитатаСрок'] = Quote $flat $srok
+        $r['ЦитатаСрок'] = QuoteS $flat $srok $secs
     }
     if (-not $r['СрокДо']) {
-        $m = [regex]::Match($flat, 'сроком\s+на\s+(\d{1,3})\s*(?:\([^)]{0,40}\)\s*)?(?:календарн\w*\s+)?(месяц|год|лет)', $opt)
-        if ($m.Success) {
+        $m = $null
+        foreach ($x in [regex]::Matches($flat, 'сроком\s+на\s+(\d{1,3})\s*(?:\([^)]{0,40}\)\s*)?(?:календарн\w*\s+)?(месяц|год|лет)', $opt)) {
+            if ($NO_TERM -notcontains (SectionAt $secs $x.Index).Kind) { $m = $x; break }
+        }
+        if ($m -ne $null) {
             $n = [int]$m.Groups[1].Value
             if ($m.Groups[2].Value.ToLower() -ne 'месяц') { $n = $n * 12 }
             $r['СрокМесяцев'] = $n
@@ -381,6 +473,7 @@ function Find([string]$text) {
         foreach ($m in [regex]::Matches($flat, 'срок\w*(.{0,200}?)(?<![а-яё])(?:по|до)\s+' + $DATE, $opt)) {
             # не срок оплаты и не срок поставки
             if ($m.Groups[1].Value -match 'оплат|плат[её]ж|внесени|перечисл|постав|отгруз|уведом') { continue }
+            if ($NO_TERM -contains (SectionAt $secs $m.Index).Kind) { continue }
             $r['СрокДо'] = ToDate $m.Groups[2].Value $m.Groups[3].Value $m.Groups[4].Value; $r['ЦитатаСрок'] = Quote $flat $m
             break
         }
@@ -389,8 +482,11 @@ function Find([string]$text) {
     if ($flat -match '(?i)пролонгир|автоматически\s+продл|считается\s+продл\w*|продлевается\s+на\s+(?:тот\s+же|такой\s+же|каждый|следующ|аналогичн|один|1)') { $r['Пролонгация'] = 1 }
 
     # индексация, %
-    $m = [regex]::Match($flat, '(?:индекс(?:ац|ир)\w*|увеличива\w*\s+(?:арендн\w*\s+)?плат\w*|повыш\w*\s+(?:арендн\w*\s+)?плат\w*)[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент)', $opt)
-    if ($m.Success) { $r['Индексация'] = ToNum $m.Groups[1].Value; $r['ЦитатаИндексация'] = Quote $flat $m }
+    foreach ($m in [regex]::Matches($flat, '(?:индекс(?:ац|ир)\w*|увеличива\w*\s+(?:арендн\w*\s+)?плат\w*|повыш\w*\s+(?:арендн\w*\s+)?плат\w*)[^%]{0,150}?(\d{1,2}(?:[.,]\d{1,2})?)\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент)', $opt)) {
+        if (@('ответственность', 'реквизиты', 'обеспечение') -contains (SectionAt $secs $m.Index).Kind) { continue }
+        $r['Индексация'] = ToNum $m.Groups[1].Value; $r['ЦитатаИндексация'] = QuoteS $flat $m $secs
+        break
+    }
 
     # площадь, которая лучше всего сходится с «плата ÷ ставка» (если в тексте несколько площадей)
     if ($r['ВМесяц'] -gt 0 -and $r['Ставка'] -gt 0 -and $areas.Count -gt 0) {
@@ -430,8 +526,16 @@ function Find([string]$text) {
     $m = [regex]::Match($flat, '(?:обеспечительн\w*|гарантийн\w*)\s+(?:платеж\w*|плат[её]ж\w*|взнос\w*|депозит\w*|сумм\w*)[^\d]{0,120}?' + $MONEY, $opt)
     if ($m.Success) { $r['Обеспечительный'] = (Checked $flat $m 1)[0]; $r['ЦитатаОбеспечительный'] = Quote $flat $m }
     elseif ($flat -match '(?i)обеспечительн\w*\s+плат[её]ж\w*[^.]{0,80}(?:в\s+размере|равн\w*)\s+(?:одн\w+|1)\s+(?:месячн|ежемесячн)') { $r['Обеспечительный'] = -1 }
-    $m = [regex]::Match($flat, '(?:арендн\w*\s+плат\w*|оплат\w*|плат[её]ж\w*)[^.;]{0,120}?(?:до|не\s+позднее|по)\s+(\d{1,2})\s*(?:-?го|-?е|\([^)]{0,20}\))?\s*(?:числа|дня|календарн\w*\s+дня)', $opt)
-    if ($m.Success -and [int]$m.Groups[1].Value -ge 1 -and [int]$m.Groups[1].Value -le 31) { $r['ДеньОплаты'] = [int]$m.Groups[1].Value }
+    $payDay = $null
+    foreach ($m in [regex]::Matches($flat, '(?:арендн\w*\s+плат\w*|оплат\w*|плат[её]ж\w*)[^.;]{0,120}?(?:до|не\s+позднее|по)\s+(\d{1,2})\s*(?:-?го|-?е|\([^)]{0,20}\))?\s*(?:числа|дня|календарн\w*\s+дня)', $opt)) {
+        $d = [int]$m.Groups[1].Value
+        if ($d -lt 1 -or $d -gt 31) { continue }
+        $k = (SectionAt $secs $m.Index).Kind
+        if (@('ответственность', 'реквизиты', 'обеспечение') -contains $k) { continue }
+        if ($payDay -eq $null -or $k -eq 'плата') { $payDay = $d }
+        if ($k -eq 'плата') { break }
+    }
+    if ($payDay -ne $null) { $r['ДеньОплаты'] = $payDay }
     if ($flat -match '(?i)(?:авансом|предоплат\w*|вперед|вперёд|за\s+текущий\s+месяц)') { $r['ОплатаВперед'] = 1 }
     $m = [regex]::Match($flat, '(?:для\s+(?:использования|размещения)\s+(?:его\s+)?(?:под|в\s+качестве)?|под\s+(?:размещение|использование)|целевое\s+назначение\s*:?|для\s+целей)\s*([^.,;()]{3,50})', $opt)
     if ($m.Success) { $r['Назначение'] = $m.Groups[1].Value.Trim() }
