@@ -7,6 +7,8 @@ rem  Первый запуск: копирует себя в %LOCALAPPDATA%\Obra
 rem  рабочую базу и создаёт на рабочем столе ярлыки:
 rem    "Обновить обработки 1С", "Ежедневный отчёт", "Накладная по фото",
 rem    "Сервис учёта", "ГОЗ затраты ПП 874", "Анализ зарплаты".
+rem  Композит - отдельная база ERP: для неё спрашивается вторая база и
+rem  создаётся ярлык "Ежедневный отчёт - Композит" (тот же отчёт в базе Композита).
 rem  Дальше: сохраните архив из письма в "Загрузки" и щёлкните ярлык
 rem  "Обновить обработки 1С" - он сам найдёт свежий архив, распакует,
 rem  соберёт .epf в папку Obrabotki_1C на рабочем столе и обновит ярлыки.
@@ -55,8 +57,9 @@ function Mask-Private([string]$t) {
     foreach ($v in @($env:USERPROFILE, $env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN, $env:LOGONSERVER)) {
         if ($v -and $v.Trim('\').Length -ge 3) { $t = $t.Replace($v.Trim('\'), '[скрыто]') }
     }
-    if ($settings -and $settings['Base']) {
-        foreach ($part in ($settings['Base'] -split ';')) {
+    foreach ($conn in @($(if ($settings) { $settings['Base'] }), $(if ($settings) { $settings['KompozitBase'] }))) {
+        if (-not $conn) { continue }
+        foreach ($part in ($conn -split ';')) {
             $val = ($part -split '=', 2)[1]
             if ($val) { $val = $val.Trim().Trim('"'); if ($val.Length -ge 3) { $t = $t.Replace($val, '[база]') } }
         }
@@ -143,6 +146,46 @@ function Choose-Base($settings) {
     $settings['Base'] = $pick.Conn
     $settings['BaseName'] = $pick.Name
     Ok "База: $($pick.Name)"
+}
+
+# Композит - отдельная база ERP. Отчёт тот же (.epf один), настройки отчёта (организация, сырьё, лимиты)
+# 1С хранит в каждой базе свои, поэтому для Композита нужен только свой ярлык с его базой.
+# Базу ищем по имени в списке баз («Композит»), иначе спрашиваем один раз; Enter - Композита на этом компьютере нет.
+function Choose-Kompozit($settings) {
+    $bases = @(Read-Bases)
+    if ($bases.Count -eq 0) { return }
+    if ($settings['KompozitBase']) {
+        if (@($bases | Where-Object { $_.Conn -eq $settings['KompozitBase'] }).Count -gt 0) { return }
+        Warn "База Композита «$($settings['KompozitName'])» пропала из списка баз 1С - выберите её заново."
+        $settings.Remove('KompozitBase'); $settings.Remove('KompozitName'); $settings.Remove('KompozitAsked')
+    }
+    if ($settings['KompozitAsked']) { return }
+    $settings['KompozitAsked'] = '1'
+    if ($settings['BaseName'] -match 'композит|kompozit|composit') {
+        Ok "Рабочая база - Композит: ярлык «Ежедневный отчёт» открывает её."
+        return
+    }
+    $others = @($bases | Where-Object { $_.Conn -ne $settings['Base'] })
+    if ($others.Count -eq 0) { return }
+    $byName = @($others | Where-Object { $_.Name -match 'композит|kompozit|composit' })
+    if ($byName.Count -eq 1) {
+        $pick = $byName[0]
+    } else {
+        Write-Host ''
+        Say 'Какая из баз - Композит? (ярлык «Ежедневный отчёт - Композит»; спрошу один раз)' 'White'
+        for ($n = 0; $n -lt $others.Count; $n++) { Say ("{0}. {1}" -f ($n + 1), $others[$n].Name) 'White' }
+        $pick = $null
+        while (-not $pick) {
+            $answer = Read-Host '  Номер базы Композита (просто Enter - базы Композита на этом компьютере нет)'
+            if (-not $answer -or -not $answer.Trim()) { Say 'Хорошо, ярлык для Композита не создаю.'; return }
+            $num = 0
+            if ([int]::TryParse($answer.Trim(), [ref]$num) -and $num -ge 1 -and $num -le $others.Count) { $pick = $others[$num - 1] }
+            else { Warn 'Нет базы с таким номером, введите ещё раз.' }
+        }
+    }
+    $settings['KompozitBase'] = $pick.Conn
+    $settings['KompozitName'] = $pick.Name
+    Ok "База Композита: $($pick.Name)"
 }
 
 function Quote-Conn($conn) { return '"' + ($conn -replace '"', '""') + '"' }
@@ -295,6 +338,7 @@ try {
     }
 
     Choose-Base $settings
+    if ($settings['Base']) { Choose-Kompozit $settings }
     Save-Settings $settings
 
     $xmls = @(Get-ChildItem $unpacked -Recurse -Filter '*.xml' -File | Where-Object { $_.Directory.Name -eq 'src' })
@@ -354,6 +398,12 @@ try {
             Make-Shortcut (Join-Path $Desktop "$($r.Title).lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['Base']) + " /Execute `"$($r.Epf)`"") "$v8client,0" "Открыть «$($r.Title)» в 1С"
         }
     }
+    # Композит: тот же ежедневный отчёт, но в базе Композита
+    $KompozitTitle = 'Ежедневный отчёт - Композит'
+    $kompozitReport = @($ready | Where-Object { (Split-Path $_.Epf -Leaf) -eq 'Otchet_rukovoditelyu.epf' }) | Select-Object -First 1
+    if ($settings['KompozitBase'] -and $kompozitReport) {
+        Make-Shortcut (Join-Path $Desktop "$KompozitTitle.lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['KompozitBase']) + " /Execute `"$($kompozitReport.Epf)`"") "$v8client,0" 'Открыть ежедневный отчёт в базе Композита'
+    }
     if (-not $settings['Base']) {
         Make-Shortcut (Join-Path $Desktop 'Обработки 1С (файлы).lnk') $EpfDir '' "$env:SystemRoot\System32\shell32.dll,3" 'Файлы .epf: открывать в 1С через Файл - Открыть'
     }
@@ -367,6 +417,7 @@ try {
             if ($settings['Base']) { Ok "  «$($r.Title)» - открывает обработку в 1С" }
             else { Ok "  «$($r.Title)»: файл $($r.Epf) - откройте в 1С через Файл - Открыть" }
         }
+        if ($settings['KompozitBase'] -and $kompozitReport) { Ok "  «$KompozitTitle» - тот же отчёт в базе $($settings['KompozitName'])" }
         Ok '  «Обновить обработки 1С» - когда придёт новый архив.'
         Say 'Если 1С уже открыта, ярлык откроет ещё одно окно 1С. Можно и по-старому: Файл - Открыть,'
         Say "файлы лежат в папке $EpfDir"
