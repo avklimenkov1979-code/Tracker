@@ -217,6 +217,7 @@ function SpecItems([string]$text) {
     if ($hu.Success -and $hl -notmatch 'вес|масс|объ[её]м') { $hdrUnit = $hu.Groups[1].Value }
     $miss = 0
     $prevLine = ''
+    $pendName = ''; $pendUnit = ''   # «Прессматериал АГ-4В | кг» строкой выше, а «1 | 60 | 392,00 | 16 464,00» — ниже
     for ($j = $start; $j -lt $lines.Count; $j++) {
         $line = (NormNums (LatFix $lines[$j])).Trim().Trim([char[]]' |').Trim()   # пустые крайние ячейки Word («… | 482 000,00 |  | »)
         if ($line -eq '') { continue }
@@ -263,8 +264,11 @@ function SpecItems([string]$text) {
         # обрывок шапки «изм. | без НДС | 6 | 6» — не позиция
         if ($name -ne '' -and ($name -replace '(?i)изм|ед(?:иниц\w*)?|без\s*н[дл]?с|безнс|с\s*ндс|руб|кол-?во|[\s.,]', '') -eq '') { continue }
         if ($nums.Count -eq 0 -and $numbered) { continue }   # строка-раздел «2. | Раздел 2. Материалы»
+        if ($nums.Count -eq 0 -and $name -ne '' -and $unit -ne '' -and $term -eq $null) { $pendName = $name; $pendUnit = $unit; continue }
         if ($nums.Count -eq 0 -and $name -ne '' -and $res.Count -gt 0 -and $term -eq $null) { $res[$res.Count - 1].Name += ' ' + $name; continue }
         if ($nums.Count -eq 0) { continue }
+        if ($name -eq '' -and $pendName -ne '') { $name = $pendName; if ($unit -eq '') { $unit = $pendUnit } }
+        $pendName = ''; $pendUnit = ''
         # строка с номерами столбцов «1 | 2 | 3 | 4 | 5» — не позиция
         if ($name -eq '' -and $term -eq $null) {
             $small = $true; foreach ($v in $nums) { if ($v -ne [Math]::Floor($v) -or $v -gt 30) { $small = $false } }
@@ -1033,6 +1037,12 @@ function Find([string]$text) {
         }
         $r['Позиции'] = ($lines -join "`n")
         $r['ПозицийНайдено'] = $items.Count
+        # общее количество — если у всех позиций одна единица измерения (иначе складывать нельзя)
+        $units = @($items | Where-Object { $_.Qty -ne $null } | ForEach-Object { ($_.Unit -replace '\.$', '').ToLower() } | Select-Object -Unique)
+        if ($units.Count -eq 1 -and $units[0] -ne '') {
+            $q = 0.0; foreach ($it in $items) { if ($it.Qty -ne $null) { $q += $it.Qty } }
+            $r['КоличествоПозиций'] = [Math]::Round($q, 3); $r['ЕдиницаПозиций'] = $units[0]
+        }
         $r['СуммаПозиций'] = [Math]::Round($sumRows, 2)
         if (-not $r['СуммаСпецификации'] -and $sumRows -gt 0 -and -not $fx) {
             $r['СуммаСпецификации'] = [Math]::Round($sumRows, 2); $r['ЦитатаСумма'] = 'сумма строк таблицы (' + $items.Count + ' поз.)'
