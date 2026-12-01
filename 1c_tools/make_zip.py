@@ -6,6 +6,8 @@
 Перед сборкой модули проверяются 1c_tools/check_bsl.py; при замечаниях архив не создаётся.
 
   python3 1c_tools/make_zip.py [папка_для_архива]
+  python3 1c_tools/make_zip.py --kompozit [папка_для_архива]   — архив для Композита (Якуб):
+      только ежедневный отчёт и накладная по фото, Obrabotki_1C_Kompozit.zip
 """
 import subprocess
 import sys
@@ -66,6 +68,44 @@ README = """ОБРАБОТКИ 1С: ЕЖЕДНЕВНЫЙ ОТЧЁТ, НАКЛА�
 """
 
 
+# Композит — отдельная база ERP: только то, что там нужно
+KOMPOZIT_PROJECTS = ["Otchet_rukovoditelyu", "Nakladnaya_po_foto"]
+README_KOMPOZIT = """ОБРАБОТКИ 1С ДЛЯ КОМПОЗИТА: ЕЖЕДНЕВНЫЙ ОТЧЁТ И НАКЛАДНАЯ ПО ФОТО
+
+ПЕРВЫЙ РАЗ (один раз на этом компьютере):
+1. Распакуйте архив целиком (правой кнопкой - «Извлечь всё»).
+2. Переименуйте ОБНОВИТЬ.txt в ОБНОВИТЬ.bat
+   (почта не пропускает .bat, поэтому он приходит с расширением .txt).
+   Если расширения не видны: в Проводнике «Вид» - отметьте «Расширения имён файлов».
+3. Дважды щёлкните ОБНОВИТЬ.bat и выберите базу Композита.
+   Если на компьютере есть и другие базы и рабочей вы выбрали не Композит,
+   скрипт следующим вопросом попросит базу Композита.
+4. На рабочем столе появятся ярлыки: «Ежедневный отчёт», «Накладная по фото»
+   (или «... - Композит», если рабочая база другая) и «Обновить обработки 1С».
+
+ПЕРВЫЙ ЗАПУСК:
+- Ежедневный отчёт: вкладка «Настройки» - организация, группа сырья, статьи
+  основного сырья, неснижаемый остаток. Затем «Диагностика» - файл прислать Андрею.
+- Накладная по фото: фото распознаёт встроенный сервис 1С по подписке ИТС
+  (ключ Яндекса не нужен). Нужна подключённая Интернет-поддержка (логин и пароль
+  портала 1С:ИТС) и баланс распознавания. XML-файл УПД загружается бесплатно.
+- Если 1С пишет, что нет прав открывать внешние обработки: администратор базы даёт
+  право «Интерактивное открытие внешних отчетов и обработок».
+
+КАЖДОЕ СЛЕДУЮЩЕЕ ОБНОВЛЕНИЕ:
+1. Сохраните архив из письма в «Загрузки» (распаковывать не нужно).
+2. Щёлкните ярлык «Обновить обработки 1С».
+   После удачного обновления архив уходит из «Загрузок» в корзину, поэтому
+   следующий сохранится под тем же именем, без «(1)», «(2)».
+
+Выбрать базы заново: удалить файл %LOCALAPPDATA%\\Obrabotki1C\\nastroyki.txt
+и щёлкнуть «Обновить обработки 1С».
+
+Если что-то не получилось - на рабочем столе появится файл Ошибка_обновления_1С_....txt,
+пришлите его. Ошибку внутри обработки присылайте кнопкой «Сообщить об ошибке».
+"""
+
+
 # Gmail не пропускает исполняемые файлы даже внутри архива — такие в архив не кладём
 # (скрипт распознавания договоров .ps1 и подготовка сканов .cs уже встроены в модуль обработки).
 SKIP = (".zip", ".epf", ".py", ".ps1", ".cs", ".bat", ".cmd", ".exe", ".js", ".vbs", ".jar", ".msi", ".com", ".scr")
@@ -90,18 +130,23 @@ def main() -> int:
         print("Архив не собран: исправьте замечания проверки.")
         return 1
 
-    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE
-    out = out_dir / f"{TOP}_dlya_pochty.zip"
+    args = sys.argv[1:]
+    kompozit = "--kompozit" in args
+    args = [a for a in args if a != "--kompozit"]
+    out_dir = Path(args[0]) if args else HERE
+    out = out_dir / (f"{TOP}_Kompozit.zip" if kompozit else f"{TOP}_dlya_pochty.zip")
+    projects = [(src, name) for src, name in PROJECTS if not kompozit or name in KOMPOZIT_PROJECTS]
+    readme = README_KOMPOZIT if kompozit else README
     zipfile.ZipInfo._encodeFilenameFlags = _cp866
     stamp = (2026, 11, 24, 12, 0, 0)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr(zipfile.ZipInfo(f"{TOP}/ПРОЧТИ_МЕНЯ.txt", stamp), "﻿" + README.replace("\n", "\r\n"))
+        z.writestr(zipfile.ZipInfo(f"{TOP}/ПРОЧТИ_МЕНЯ.txt", stamp), "\ufeff" + readme.replace("\n", "\r\n"))
         z.writestr(zipfile.ZipInfo(f"{TOP}/ОБНОВИТЬ.txt", stamp), crlf(HERE / "ОБНОВИТЬ.bat"))
         z.writestr(zipfile.ZipInfo(f"{TOP}/ДЛЯ_АДМИНИСТРАТОРА_распознавание.txt", stamp),
                    "\ufeff" + (HERE / "ДЛЯ_АДМИНИСТРАТОРА_распознавание.txt").read_text(encoding="utf-8").replace("\n", "\r\n"))
         z.writestr(zipfile.ZipInfo(f"{TOP}/ПОДКЛЮЧИТЬ_НАВСЕГДА.txt", stamp),
                    "\ufeff" + (HERE / "ПОДКЛЮЧИТЬ_НАВСЕГДА.txt").read_text(encoding="utf-8").replace("\n", "\r\n"))
-        for src, name in PROJECTS:
+        for src, name in projects:
             for path in sorted(src.rglob("*")):
                 if path.is_dir() or "__pycache__" in path.parts:
                     continue
