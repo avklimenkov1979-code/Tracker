@@ -45,6 +45,7 @@ $Products = @{
     'СервисУчета'             = @{ Title = 'Сервис учёта';       Epf = 'Servis_ucheta.epf' }
     'ЗатратыГОЗ874'           = @{ Title = 'ГОЗ затраты ПП 874'; Epf = 'GOZ_zatraty_874.epf' }
     'АнализЗарплатыСотрудников' = @{ Title = 'Анализ зарплаты';   Epf = 'Analiz_zarplaty.epf' }
+    'ПомощникБухгалтера'      = @{ Title = 'Помощник бухгалтера'; Epf = 'Pomoshnik_buhgaltera.epf' }
 }
 $ArchivePatterns = @('Obrabotki_1C*.zip', 'Otchet_rukovoditelyu*.zip', 'Nakladnaya_po_foto*.zip')
 
@@ -429,7 +430,7 @@ try {
     # ярлыки на рабочем столе
     Make-Shortcut (Join-Path $Desktop 'Обновить обработки 1С.lnk') $Installed '' "$env:SystemRoot\System32\shell32.dll,238" 'Найти свежий архив в Загрузках и обновить обработки 1С'
     # «/C Композит» - параметр запуска: ежедневный отчёт тогда показывает данные только по организации Композит
-    $KompozitEpf = @('Otchet_rukovoditelyu.epf', 'Nakladnaya_po_foto.epf')
+    $KompozitEpf = @('Otchet_rukovoditelyu.epf', 'Nakladnaya_po_foto.epf', 'Pomoshnik_buhgaltera.epf')
     $KompozitParam = ' /C Композит'
     $MainIsKompozit = $settings['KompozitOnly'] -or ($settings['BaseName'] -match 'композит|kompozit|composit')
     foreach ($r in $ready) {
