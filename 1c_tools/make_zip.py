@@ -142,6 +142,10 @@ def main() -> int:
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr(zipfile.ZipInfo(f"{TOP}/ПРОЧТИ_МЕНЯ.txt", stamp), "\ufeff" + readme.replace("\n", "\r\n"))
         z.writestr(zipfile.ZipInfo(f"{TOP}/ОБНОВИТЬ.txt", stamp), crlf(HERE / "ОБНОВИТЬ.bat"))
+        if kompozit:
+            # по этому файлу ОБНОВИТЬ.bat понимает, что база - Композит, и открывает отчёт только по Композиту
+            z.writestr(zipfile.ZipInfo(f"{TOP}/ДЛЯ_КОМПОЗИТА.txt", stamp),
+                       "\ufeffАрхив для базы 1С Композита: ежедневный отчёт показывает данные только по организации Композит.\r\n")
         z.writestr(zipfile.ZipInfo(f"{TOP}/ДЛЯ_АДМИНИСТРАТОРА_распознавание.txt", stamp),
                    "\ufeff" + (HERE / "ДЛЯ_АДМИНИСТРАТОРА_распознавание.txt").read_text(encoding="utf-8").replace("\n", "\r\n"))
         z.writestr(zipfile.ZipInfo(f"{TOP}/ПОДКЛЮЧИТЬ_НАВСЕГДА.txt", stamp),

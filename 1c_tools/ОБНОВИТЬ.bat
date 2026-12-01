@@ -134,7 +134,8 @@ function Choose-Base($settings) {
         $pick = $bases[0]
     } else {
         Write-Host ''
-        Say 'Выберите вашу рабочую базу 1С (спрошу один раз и запомню):' 'White'
+        if ($settings['KompozitOnly']) { Say 'Выберите базу 1С Композита (спрошу один раз и запомню):' 'White' }
+        else { Say 'Выберите вашу рабочую базу 1С (спрошу один раз и запомню):' 'White' }
         for ($n = 0; $n -lt $bases.Count; $n++) { Say ("{0}. {1}" -f ($n + 1), $bases[$n].Name) 'White' }
         $pick = $null
         while (-not $pick) {
@@ -362,8 +363,17 @@ try {
         }
     }
 
+    # архив для Композита (в нём файл ДЛЯ_КОМПОЗИТА.txt): рабочая база - Композит, отчёт открывается только по Композиту
+    if (Get-ChildItem $unpacked -Recurse -File -Filter 'ДЛЯ_КОМПОЗИТА.txt' -ErrorAction SilentlyContinue | Select-Object -First 1) {
+        # впервые пришёл архив для Композита, а запомнена база не Композита - спросить базу заново
+        if (-not $settings['KompozitOnly'] -and $settings['Base'] -and $settings['BaseName'] -notmatch 'композит|kompozit|composit') {
+            Warn "Запомнена база «$($settings['BaseName'])». Это архив для Композита - выберите базу Композита."
+            $settings.Remove('Base'); $settings.Remove('BaseName')
+        }
+        $settings['KompozitOnly'] = '1'
+    }
     Choose-Base $settings
-    if ($settings['Base']) { Choose-Kompozit $settings }
+    if ($settings['Base'] -and -not $settings['KompozitOnly']) { Choose-Kompozit $settings }
     Save-Settings $settings
 
     $xmls = @(Get-ChildItem $unpacked -Recurse -Filter '*.xml' -File | Where-Object { $_.Directory.Name -eq 'src' })
@@ -418,17 +428,21 @@ try {
 
     # ярлыки на рабочем столе
     Make-Shortcut (Join-Path $Desktop 'Обновить обработки 1С.lnk') $Installed '' "$env:SystemRoot\System32\shell32.dll,238" 'Найти свежий архив в Загрузках и обновить обработки 1С'
+    # «/C Композит» - параметр запуска: ежедневный отчёт тогда показывает данные только по организации Композит
+    $KompozitEpf = @('Otchet_rukovoditelyu.epf', 'Nakladnaya_po_foto.epf')
+    $KompozitParam = ' /C Композит'
+    $MainIsKompozit = $settings['KompozitOnly'] -or ($settings['BaseName'] -match 'композит|kompozit|composit')
     foreach ($r in $ready) {
         if ($settings['Base']) {
-            Make-Shortcut (Join-Path $Desktop "$($r.Title).lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['Base']) + " /Execute `"$($r.Epf)`"") "$v8client,0" "Открыть «$($r.Title)» в 1С"
+            $extra = if ($MainIsKompozit -and ($KompozitEpf -contains (Split-Path $r.Epf -Leaf))) { $KompozitParam } else { '' }
+            Make-Shortcut (Join-Path $Desktop "$($r.Title).lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['Base']) + " /Execute `"$($r.Epf)`"" + $extra) "$v8client,0" "Открыть «$($r.Title)» в 1С"
         }
     }
     # Композит: те же обработки, но в базе Композита
-    $KompozitEpf = @('Otchet_rukovoditelyu.epf', 'Nakladnaya_po_foto.epf')
     $kompozitReady = @($ready | Where-Object { $KompozitEpf -contains (Split-Path $_.Epf -Leaf) })
-    if ($settings['KompozitBase']) {
+    if ($settings['KompozitBase'] -and -not $settings['KompozitOnly']) {
         foreach ($r in $kompozitReady) {
-            Make-Shortcut (Join-Path $Desktop "$($r.Title) - Композит.lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['KompozitBase']) + " /Execute `"$($r.Epf)`"") "$v8client,0" "Открыть «$($r.Title)» в базе Композита"
+            Make-Shortcut (Join-Path $Desktop "$($r.Title) - Композит.lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['KompozitBase']) + " /Execute `"$($r.Epf)`"" + $KompozitParam) "$v8client,0" "Открыть «$($r.Title)» в базе Композита"
         }
     }
     if (-not $settings['Base']) {
@@ -446,7 +460,7 @@ try {
             if ($settings['Base']) { Ok "  «$($r.Title)» - открывает обработку в 1С" }
             else { Ok "  «$($r.Title)»: файл $($r.Epf) - откройте в 1С через Файл - Открыть" }
         }
-        if ($settings['KompozitBase']) {
+        if ($settings['KompozitBase'] -and -not $settings['KompozitOnly']) {
             foreach ($r in $kompozitReady) { Ok "  «$($r.Title) - Композит» - то же в базе $($settings['KompozitName'])" }
         }
         Ok '  «Обновить обработки 1С» - когда придёт новый архив.'
