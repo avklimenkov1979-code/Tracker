@@ -264,6 +264,35 @@ function Expand-Zip($zip, $dest) {
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest, [Text.Encoding]::GetEncoding(866))
 }
 
+# Архивы обработок в «Загрузках», на рабочем столе и в «Документах»
+function Find-Archives {
+    $places = @()
+    try { $places += (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch { }
+    $places += (Join-Path $env:USERPROFILE 'Downloads'), $Desktop, [Environment]::GetFolderPath('MyDocuments')
+    $zips = @()
+    foreach ($pl in ($places | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
+        foreach ($pat in $ArchivePatterns) { $zips += Get-ChildItem $pl -Filter $pat -File -ErrorAction SilentlyContinue }
+    }
+    return @($zips | Sort-Object FullName -Unique)
+}
+
+# После удачного обновления архивы обработок убираются в корзину: тогда следующий архив из письма
+# сохранится под тем же именем, а не «Obrabotki_1C_dlya_pochty (1).zip», «(2)»... (нумерацию добавляет браузер
+# или почта, если файл с таким именем уже есть). Из корзины архив при необходимости можно восстановить.
+function Remove-UsedArchives {
+    $zips = @(Find-Archives)
+    if ($zips.Count -eq 0) { return }
+    try { Add-Type -AssemblyName Microsoft.VisualBasic } catch { return }
+    $n = 0
+    foreach ($z in $zips) {
+        try {
+            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($z.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
+            $n++
+        } catch { }
+    }
+    if ($n -gt 0) { Say "Архивы обработок из «Загрузок» убраны в корзину ($n): следующий из письма сохранится под тем же именем." }
+}
+
 function Find-Source {
     # 1) архив или папка, перетащенные на ярлык
     if ($env:OBN_ARG -and (Test-Path $env:OBN_ARG)) { return (Get-Item $env:OBN_ARG) }
@@ -274,13 +303,7 @@ function Find-Source {
         return (Get-Item $selfDir)
     }
     # 3) самый свежий архив в Загрузках, на рабочем столе или в Документах
-    $places = @()
-    try { $places += (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch { }
-    $places += (Join-Path $env:USERPROFILE 'Downloads'), $Desktop, [Environment]::GetFolderPath('MyDocuments')
-    $zips = @()
-    foreach ($pl in ($places | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
-        foreach ($pat in $ArchivePatterns) { $zips += Get-ChildItem $pl -Filter $pat -File -ErrorAction SilentlyContinue }
-    }
+    $zips = @(Find-Archives)
     if ($zips.Count -gt 0) { return ($zips | Sort-Object LastWriteTime -Descending | Select-Object -First 1) }
     # 4) не нашли - спросим
     Warn 'Не нашёл архив с обработками в «Загрузках». Укажите его сами.'
@@ -412,6 +435,8 @@ try {
         Make-Shortcut (Join-Path $Desktop 'Обработки 1С (файлы).lnk') $EpfDir '' "$env:SystemRoot\System32\shell32.dll,3" 'Файлы .epf: открывать в 1С через Файл - Открыть'
     }
     try { Remove-Item $Work -Recurse -Force } catch { }
+    # архив больше не нужен - убираем, чтобы следующий сохранился без «(1)»; при ошибке оставляем для повтора
+    if ($failed.Count -eq 0) { try { Remove-UsedArchives } catch { } }
 
     Write-Host ''
     Write-Host '  ==========================================================' -ForegroundColor Green
