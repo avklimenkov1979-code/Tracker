@@ -41,7 +41,7 @@ $NUM = '(\d{1,4}(?:[  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)'
 $M2 = '(?:кв\.?\s*м\b\.?|кв\.?\s*м\.|кв\.?\s*метр\w*|м\.?\s*кв\.?|м\s?2\b|м²|квадратн\w*\s+метр\w*)'
 $RUB = '(?:руб\w*\.?|₽|р\.|rub\b|rur\b)'
 $MONTH = '(\d{1,2}|январ[ья]|феврал[ья]|марта?|апрел[ья]|мая|май|июн[ья]|июл[ья]|августа?|сентябр[ья]|октябр[ья]|ноябр[ья]|декабр[ья]|янв|фев|мар|апр|июн|июл|авг|сен|сент|окт|ноя|дек)'
-$DATE = '(?:[«"]\s?)?(\d{1,2})(?:\s?[»"])?\s*(?:[./\-]|\s)\s*' + $MONTH + '\.?\s*(?:[./\-]|\s)\s*(\d{4})'
+$DATE = '(?:[«"]\s?)?(\d{1,2})(?:\s?[»«"])?(?:\s*(?:[./\-]|\s)\s*|(?<=[»«"]))' + $MONTH + '\.?\s*(?:[./\-]|\s)\s*(\d{4})'
 
 function ToNum([string]$s) {
     $t = ($s -replace '[\s ]', '') -replace ',', '.'
@@ -84,6 +84,12 @@ function WordsToNum([string]$s) {
     if (-not $any) { return 0 }
     return $total + $group
 }
+# пропись подменяет цифры, только если в ней столько же разрядов: OCR в цифрах путает знаки, но не теряет разряды,
+# а испорченная пропись («… тысяч …» без распознанных слов) давала 1000 вместо 235 375
+function WordsOk($words, $digits) {
+    if ($digits -eq $null) { return $true }
+    return ([string][Math]::Floor($words)).Length -eq ([string][Math]::Floor($digits)).Length
+}
 # цифры, сверенные с суммой прописью в скобках сразу после них: при расхождении верим прописи
 # (в цифрах распознавание ошибается чаще: пропущенный пробел, «3» вместо «8»)
 function Checked([string]$flat, $m, [int]$grp) {
@@ -93,7 +99,7 @@ function Checked([string]$flat, $m, [int]$grp) {
     $w = [regex]::Match($after, '^\s*(?:руб\w*\.?\s*)?\(([^)]{3,250})\)')
     if ($w.Success) {
         $words = WordsToNum $w.Groups[1].Value
-        if ($words -gt 0 -and ($digits -eq $null -or [Math]::Abs($words - [Math]::Floor($digits)) -gt 0.5)) { return @($words, 'по сумме прописью') }
+        if ($words -gt 0 -and ($digits -eq $null -or [Math]::Abs($words - [Math]::Floor($digits)) -gt 0.5) -and (WordsOk $words $digits)) { return @($words, 'по сумме прописью') }
     }
     return @($digits, '')
 }
@@ -106,6 +112,8 @@ function Quote([string]$flat, $m) {
 function NormNums([string]$t) {
     $t = [regex]::Replace($t, '(?<![\d.,])(\d{1,3})\.(\d{3})(?:\.(\d{3}))?,(\d{2})(?![\d])', { param($m) $v = $m.Groups[1].Value + ' ' + $m.Groups[2].Value; if ($m.Groups[3].Success) { $v += ' ' + $m.Groups[3].Value }; return $v + ',' + $m.Groups[4].Value })
     $t = [regex]::Replace($t, '(\d)-(\d{2})(?=\s*(?:\(|руб|р\.|₽|$))', '$1,$2')
+    # OCR: буквы «О» вместо нулей в группе разрядов: «574 ООО рублей» -> «574 000 рублей»
+    $t = [regex]::Replace($t, '(?<=\d[  ])[ОOоo]{3}(?![А-Яа-яЁёA-Za-z\d])', '000')
     # «1 500 000-00» отдельной ячейкой таблицы; «фр. 20-40», «ГОСТ 10704-91» внутри наименования не трогаем
     $t = [regex]::Replace($t, '(?<=\|\s)(\d{1,3}(?:[  ]\d{3})*)-(\d{2})(?=\s\|)', '$1,$2')
     return $t
@@ -377,7 +385,7 @@ function Find([string]$text) {
     }
     # не договор аренды по заголовку (поставка, перевозка, купля-продажа) — показать на проверку
     if (-not $isAdd -and $flat.Substring(0, [Math]::Min(250, $flat.Length)) -notmatch '(?i)аренд|субаренд|найм|спецификац' -and
-        $flat.Substring(0, [Math]::Min(250, $flat.Length)) -match '(?i)договор\w*\s+(?:\S+\s+){0,2}?(поставк\w*|перевозк\w*|купли|подряд\w*|оказани\w*\s+услуг)') {
+        $flat.Substring(0, [Math]::Min(250, $flat.Length)) -match '(?i)договор\w*\s+(?:\S+\s+){0,4}?(поставк\w*|перевозк\w*|купли|подряд\w*|оказани\w*\s+услуг)') {
         $r['ВидПоЗаголовку'] = $matches[1]
     }
     $head = $flat.Substring(0, [Math]::Min(800, $flat.Length))
@@ -462,7 +470,7 @@ function Find([string]$text) {
         $words = 0
         foreach ($gi in 2, 3) { if ($words -eq 0 -and $m.Groups[$gi].Success) { $words = WordsToNum $m.Groups[$gi].Value } }
         $viaWords = $false
-        if ($words -gt 0 -and [Math]::Abs($words - [Math]::Floor($val)) -gt 0.5) { $val = $words; $viaWords = $true }
+        if ($words -gt 0 -and [Math]::Abs($words - [Math]::Floor($val)) -gt 0.5 -and (WordsOk $words $val)) { $val = $words; $viaWords = $true }
         if ($m.Groups['kop'].Success -and -not $viaWords -and $val -eq [Math]::Floor($val)) { $val += [int]$m.Groups['kop'].Value / 100 }
         $bStart = [Math]::Max(0, $m.Index - 220)
         $before = $flat.Substring($bStart, $m.Index - $bStart).ToLower()
@@ -720,7 +728,8 @@ function Find([string]$text) {
     elseif ($pairs.Count -eq 1) {
         $pp = $pairs[0]
         $ok1 = $r['Площадь'] -gt 0 -and $r['Ставка'] -gt 0 -and $r['ВМесяц'] -gt 0 -and [Math]::Abs($r['Площадь'] * $r['Ставка'] - $r['ВМесяц']) -le $r['ВМесяц'] * 0.05
-        if (-not $ok1) {
+        # «4 м² × 250 = 1 000» сходится, но это мусор, а пара «941,5 м² × 250 = 235 375» — настоящая плата
+        if (-not $ok1 -or $pp.T.Val -gt $r['ВМесяц'] * 5) {
             $r['Площадь'] = $pp.A.Val; $r['ЦитатаПлощадь'] = QuoteS $flat $pp.A.M $secs
             $r['ВМесяц'] = $pp.T.Val; $r['ЦитатаВМесяц'] = QuoteS $flat $pp.T.M $secs
             $r['Ставка'] = [Math]::Round($pp.Rm, 2); $r['ЦитатаСтавка'] = QuoteS $flat $pp.R.M $secs
