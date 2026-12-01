@@ -76,6 +76,8 @@ def main() -> int:
         z.writestr(zipfile.ZipInfo(f"{TOP}/ПРОЧТИ_МЕНЯ.txt", stamp), "﻿" + README.replace("\n", "\r\n"))
         # .bat — только с переводами строк Windows (CRLF): с одним LF cmd выполняет его с ошибками и окно сразу закрывается
         z.writestr(zipfile.ZipInfo(f"{TOP}/ОБНОВИТЬ.txt", stamp), crlf(HERE / "ОБНОВИТЬ.bat"))
+        z.writestr(zipfile.ZipInfo(f"{TOP}/ДЛЯ_АДМИНИСТРАТОРА_распознавание.txt", stamp),
+                   "\ufeff" + (HERE / "ДЛЯ_АДМИНИСТРАТОРА_распознавание.txt").read_text(encoding="utf-8").replace("\n", "\r\n"))
         z.writestr(zipfile.ZipInfo(f"{TOP}/ПОДКЛЮЧИТЬ_НАВСЕГДА.txt", stamp),
                    "\ufeff" + (HERE / "ПОДКЛЮЧИТЬ_НАВСЕГДА.txt").read_text(encoding="utf-8").replace("\n", "\r\n"))
         for src, name in PROJECTS:
