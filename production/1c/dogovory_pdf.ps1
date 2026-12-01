@@ -688,6 +688,46 @@ function Find([string]$text) {
             }
         }
     }
+    # пары «площадь × ставка = плата»: суммы, которые сходятся с какой-то площадью и ставкой из текста.
+    # Два помещения с разными ставками («помещение № 1 … 3733 руб./м² в год … 866 678 руб.; помещение № 2 … 1866 руб./м² … 43 990 руб.»),
+    # помещение и навес — складываем; одна пара, а выбранные площадь / плата с ней не сходятся — берём пару
+    $pairs = New-Object Collections.ArrayList
+    $usedA = @{}; $usedT = @{}
+    foreach ($c in $totals) {
+        if ($c.PerM2 -or $c.Score -lt 2 -or $c.From -or $c.Year -or $c.Q -or $usedT.ContainsKey([string]$c.Val)) { continue }
+        $hit = $null
+        foreach ($rr in $totals) {
+            if (-not $rr.PerM2 -or $rr.Score -lt -2) { continue }
+            $rm = $rr.Val; if ($rr.Year) { $rm = $rr.Val / 12 } elseif ($rr.Q) { $rm = $rr.Val / 3 }
+            foreach ($a in $areas) {
+                if ($hit -ne $null -or $a.Kind -eq 'здание' -or $a.Score -lt 0 -or $usedA.ContainsKey([string]$a.Val)) { continue }
+                foreach ($k in 1.0, 1.2, 1.22, (1 / 1.2), (1 / 1.22)) {
+                    if ($hit -eq $null -and [Math]::Abs($a.Val * $rm * $k - $c.Val) -le $c.Val * 0.01) { $hit = [pscustomobject]@{ A = $a; T = $c; R = $rr; Rm = $rm } }
+                }
+            }
+        }
+        if ($hit -ne $null) { [void]$pairs.Add($hit); $usedA[[string]$hit.A.Val] = 1; $usedT[[string]$c.Val] = 1 }
+    }
+    if ($pairs.Count -ge 2) {
+        $sa = 0.0; $st = 0.0; $parts = @()
+        foreach ($pp in $pairs) { $sa += $pp.A.Val; $st += $pp.T.Val; $parts += ((Fmt $pp.A.Val) + ' м² × ' + (Fmt ([Math]::Round($pp.Rm, 2))) + ' = ' + (Fmt $pp.T.Val)) }
+        $r['Площадь'] = [Math]::Round($sa, 2); $r['ВМесяц'] = [Math]::Round($st, 2); $r['Ставка'] = [Math]::Round($st / $sa, 2)
+        $r['ЦитатаПлощадь'] = 'несколько помещений: ' + ($parts -join '; ')
+        $r['ЦитатаВМесяц'] = $r['ЦитатаПлощадь']
+        if ($pairs[0].T.Vat -ne '') { $r['НДС'] = $pairs[0].T.Vat }
+        $r['Проверить'] = 'несколько помещений с разной ставкой — площадь и плата сложены, ставка средняя: ' + ($parts -join '; ')
+    }
+    elseif ($pairs.Count -eq 1) {
+        $pp = $pairs[0]
+        $ok1 = $r['Площадь'] -gt 0 -and $r['Ставка'] -gt 0 -and $r['ВМесяц'] -gt 0 -and [Math]::Abs($r['Площадь'] * $r['Ставка'] - $r['ВМесяц']) -le $r['ВМесяц'] * 0.05
+        if (-not $ok1) {
+            $r['Площадь'] = $pp.A.Val; $r['ЦитатаПлощадь'] = QuoteS $flat $pp.A.M $secs
+            $r['ВМесяц'] = $pp.T.Val; $r['ЦитатаВМесяц'] = QuoteS $flat $pp.T.M $secs
+            $r['Ставка'] = [Math]::Round($pp.Rm, 2); $r['ЦитатаСтавка'] = QuoteS $flat $pp.R.M $secs
+            if ($pp.T.Vat -ne '') { $r['НДС'] = $pp.T.Vat }
+            $r['Проверить'] = 'площадь, ставка и плата выбраны по совпадению «площадь × ставка = плата» — проверьте цитаты'
+        }
+    }
     # площадь должна сходиться с платой: меньше 30 руб. за м² в месяц не бывает — значит взята площадь здания / участка или ошибка OCR
     # (кроме аренды земельного участка: там и 2 руб./м² в месяц — норма)
     # открытая площадка, навес, вагономесто — там и 15 руб./м² в месяц бывает; площадь, сошедшаяся со ставкой, не отбрасываем
