@@ -6,7 +6,7 @@ rem
 rem  Первый запуск: копирует себя в %LOCALAPPDATA%\Obrabotki1C, спрашивает
 rem  рабочую базу и создаёт на рабочем столе ярлыки:
 rem    "Обновить обработки 1С", "Ежедневный отчёт", "Накладная по фото",
-rem    "Сервис учёта", "ГОЗ затраты ПП 874".
+rem    "Сервис учёта", "ГОЗ затраты ПП 874", "Анализ зарплаты".
 rem  Дальше: сохраните архив из письма в "Загрузки" и щёлкните ярлык
 rem  "Обновить обработки 1С" - он сам найдёт свежий архив, распакует,
 rem  соберёт .epf в папку Obrabotki_1C на рабочем столе и обновит ярлыки.
@@ -24,8 +24,13 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
 $HomeDir   = Join-Path $env:LOCALAPPDATA 'Obrabotki1C'
 $Desktop   = [Environment]::GetFolderPath('Desktop')
-# готовые обработки (.epf) - в папку «Obrabotki_1C» на рабочем столе
+# готовые обработки (.epf) - в папку «Obrabotki_1C» на рабочем столе. Рабочий стол бывает на сервере (\\fs\...),
+# в профиле или в OneDrive: берём тот, где папка «Obrabotki_1C» уже есть, иначе - рабочий стол Windows.
 $EpfDir    = Join-Path $Desktop 'Obrabotki_1C'
+foreach ($cand in @($Desktop, (Join-Path $env:USERPROFILE 'Desktop'), (Join-Path $env:USERPROFILE 'Рабочий стол'),
+                    $(if ($env:OneDrive) { Join-Path $env:OneDrive 'Desktop' }), $(if ($env:OneDrive) { Join-Path $env:OneDrive 'Рабочий стол' }))) {
+    if ($cand -and (Test-Path (Join-Path $cand 'Obrabotki_1C'))) { $EpfDir = Join-Path $cand 'Obrabotki_1C'; break }
+}
 $Installed = Join-Path $HomeDir 'ОБНОВИТЬ.bat'
 $SettingsFile = Join-Path $HomeDir 'nastroyki.txt'
 $Work      = Join-Path $env:TEMP 'obrabotki1c_build'
@@ -36,6 +41,7 @@ $Products = @{
     'ЗагрузкаНакладнойПоФото' = @{ Title = 'Накладная по фото';  Epf = 'Nakladnaya_po_foto.epf' }
     'СервисУчета'             = @{ Title = 'Сервис учёта';       Epf = 'Servis_ucheta.epf' }
     'ЗатратыГОЗ874'           = @{ Title = 'ГОЗ затраты ПП 874'; Epf = 'GOZ_zatraty_874.epf' }
+    'АнализЗарплатыСотрудников' = @{ Title = 'Анализ зарплаты';   Epf = 'Analiz_zarplaty.epf' }
 }
 $ArchivePatterns = @('Obrabotki_1C*.zip', 'Otchet_rukovoditelyu*.zip', 'Nakladnaya_po_foto*.zip')
 
@@ -364,6 +370,7 @@ try {
         Ok '  «Обновить обработки 1С» - когда придёт новый архив.'
         Say 'Если 1С уже открыта, ярлык откроет ещё одно окно 1С. Можно и по-старому: Файл - Открыть,'
         Say "файлы лежат в папке $EpfDir"
+        try { Start-Process explorer.exe $EpfDir } catch { }   # показать папку с новыми файлами
         Say 'Обработка, открытая до обновления, остаётся старой: закройте её и откройте ярлыком заново.'
     }
     if ($failed.Count -gt 0) { Fail ('Не обновлено: ' + ($failed -join ', ')) }
