@@ -6,7 +6,10 @@ rem
 rem  Первый запуск: копирует себя в %LOCALAPPDATA%\Obrabotki1C, спрашивает
 rem  рабочую базу и создаёт на рабочем столе ярлыки:
 rem    "Обновить обработки 1С", "Ежедневный отчёт", "Накладная по фото",
-rem    "Сервис учёта", "ГОЗ затраты ПП 874".
+rem    "Сервис учёта", "ГОЗ затраты ПП 874", "Анализ зарплаты".
+rem  Композит - отдельная база ERP: для неё спрашивается вторая база и
+rem  создаются ярлыки "Ежедневный отчёт - Композит" и "Накладная по фото - Композит"
+rem  (те же обработки, открываются в базе Композита).
 rem  Дальше: сохраните архив из письма в "Загрузки" и щёлкните ярлык
 rem  "Обновить обработки 1С" - он сам найдёт свежий архив, распакует,
 rem  соберёт .epf в папку Obrabotki_1C на рабочем столе и обновит ярлыки.
@@ -24,8 +27,13 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
 $HomeDir   = Join-Path $env:LOCALAPPDATA 'Obrabotki1C'
 $Desktop   = [Environment]::GetFolderPath('Desktop')
-# готовые обработки (.epf) - в папку «Obrabotki_1C» на рабочем столе
+# готовые обработки (.epf) - в папку «Obrabotki_1C» на рабочем столе. Рабочий стол бывает на сервере (\\fs\...),
+# в профиле или в OneDrive: берём тот, где папка «Obrabotki_1C» уже есть, иначе - рабочий стол Windows.
 $EpfDir    = Join-Path $Desktop 'Obrabotki_1C'
+foreach ($cand in @($Desktop, (Join-Path $env:USERPROFILE 'Desktop'), (Join-Path $env:USERPROFILE 'Рабочий стол'),
+                    $(if ($env:OneDrive) { Join-Path $env:OneDrive 'Desktop' }), $(if ($env:OneDrive) { Join-Path $env:OneDrive 'Рабочий стол' }))) {
+    if ($cand -and (Test-Path (Join-Path $cand 'Obrabotki_1C'))) { $EpfDir = Join-Path $cand 'Obrabotki_1C'; break }
+}
 $Installed = Join-Path $HomeDir 'ОБНОВИТЬ.bat'
 $SettingsFile = Join-Path $HomeDir 'nastroyki.txt'
 $Work      = Join-Path $env:TEMP 'obrabotki1c_build'
@@ -36,6 +44,8 @@ $Products = @{
     'ЗагрузкаНакладнойПоФото' = @{ Title = 'Накладная по фото';  Epf = 'Nakladnaya_po_foto.epf' }
     'СервисУчета'             = @{ Title = 'Сервис учёта';       Epf = 'Servis_ucheta.epf' }
     'ЗатратыГОЗ874'           = @{ Title = 'ГОЗ затраты ПП 874'; Epf = 'GOZ_zatraty_874.epf' }
+    'АнализЗарплатыСотрудников' = @{ Title = 'Анализ зарплаты';   Epf = 'Analiz_zarplaty.epf' }
+    'ПомощникБухгалтера'      = @{ Title = 'Помощник бухгалтера'; Epf = 'Pomoshnik_buhgaltera.epf' }
 }
 $ArchivePatterns = @('Obrabotki_1C*.zip', 'Otchet_rukovoditelyu*.zip', 'Nakladnaya_po_foto*.zip')
 
@@ -49,8 +59,9 @@ function Mask-Private([string]$t) {
     foreach ($v in @($env:USERPROFILE, $env:USERNAME, $env:COMPUTERNAME, $env:USERDOMAIN, $env:LOGONSERVER)) {
         if ($v -and $v.Trim('\').Length -ge 3) { $t = $t.Replace($v.Trim('\'), '[скрыто]') }
     }
-    if ($settings -and $settings['Base']) {
-        foreach ($part in ($settings['Base'] -split ';')) {
+    foreach ($conn in @($(if ($settings) { $settings['Base'] }), $(if ($settings) { $settings['KompozitBase'] }))) {
+        if (-not $conn) { continue }
+        foreach ($part in ($conn -split ';')) {
             $val = ($part -split '=', 2)[1]
             if ($val) { $val = $val.Trim().Trim('"'); if ($val.Length -ge 3) { $t = $t.Replace($val, '[база]') } }
         }
@@ -124,7 +135,8 @@ function Choose-Base($settings) {
         $pick = $bases[0]
     } else {
         Write-Host ''
-        Say 'Выберите вашу рабочую базу 1С (спрошу один раз и запомню):' 'White'
+        if ($settings['KompozitOnly']) { Say 'Выберите базу 1С Композита (спрошу один раз и запомню):' 'White' }
+        else { Say 'Выберите вашу рабочую базу 1С (спрошу один раз и запомню):' 'White' }
         for ($n = 0; $n -lt $bases.Count; $n++) { Say ("{0}. {1}" -f ($n + 1), $bases[$n].Name) 'White' }
         $pick = $null
         while (-not $pick) {
@@ -137,6 +149,47 @@ function Choose-Base($settings) {
     $settings['Base'] = $pick.Conn
     $settings['BaseName'] = $pick.Name
     Ok "База: $($pick.Name)"
+}
+
+# Композит - отдельная база ERP. Обработки те же (.epf один), их настройки (организация, сырьё, лимиты,
+# ключ распознавания, сопоставления товаров поставщиков) 1С хранит в каждой базе свои,
+# поэтому для Композита нужны только свои ярлыки с его базой.
+# Базу ищем по имени в списке баз («Композит»), иначе спрашиваем один раз; Enter - Композита на этом компьютере нет.
+function Choose-Kompozit($settings) {
+    $bases = @(Read-Bases)
+    if ($bases.Count -eq 0) { return }
+    if ($settings['KompozitBase']) {
+        if (@($bases | Where-Object { $_.Conn -eq $settings['KompozitBase'] }).Count -gt 0) { return }
+        Warn "База Композита «$($settings['KompozitName'])» пропала из списка баз 1С - выберите её заново."
+        $settings.Remove('KompozitBase'); $settings.Remove('KompozitName'); $settings.Remove('KompozitAsked')
+    }
+    if ($settings['KompozitAsked']) { return }
+    $settings['KompozitAsked'] = '1'
+    if ($settings['BaseName'] -match 'композит|kompozit|composit') {
+        Ok "Рабочая база - Композит: обычные ярлыки открывают её."
+        return
+    }
+    $others = @($bases | Where-Object { $_.Conn -ne $settings['Base'] })
+    if ($others.Count -eq 0) { return }
+    $byName = @($others | Where-Object { $_.Name -match 'композит|kompozit|composit' })
+    if ($byName.Count -eq 1) {
+        $pick = $byName[0]
+    } else {
+        Write-Host ''
+        Say 'Какая из баз - Композит? (ярлыки «... - Композит»; спрошу один раз)' 'White'
+        for ($n = 0; $n -lt $others.Count; $n++) { Say ("{0}. {1}" -f ($n + 1), $others[$n].Name) 'White' }
+        $pick = $null
+        while (-not $pick) {
+            $answer = Read-Host '  Номер базы Композита (просто Enter - базы Композита на этом компьютере нет)'
+            if (-not $answer -or -not $answer.Trim()) { Say 'Хорошо, ярлыки для Композита не создаю.'; return }
+            $num = 0
+            if ([int]::TryParse($answer.Trim(), [ref]$num) -and $num -ge 1 -and $num -le $others.Count) { $pick = $others[$num - 1] }
+            else { Warn 'Нет базы с таким номером, введите ещё раз.' }
+        }
+    }
+    $settings['KompozitBase'] = $pick.Conn
+    $settings['KompozitName'] = $pick.Name
+    Ok "База Композита: $($pick.Name)"
 }
 
 function Quote-Conn($conn) { return '"' + ($conn -replace '"', '""') + '"' }
@@ -213,6 +266,35 @@ function Expand-Zip($zip, $dest) {
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest, [Text.Encoding]::GetEncoding(866))
 }
 
+# Архивы обработок в «Загрузках», на рабочем столе и в «Документах»
+function Find-Archives {
+    $places = @()
+    try { $places += (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch { }
+    $places += (Join-Path $env:USERPROFILE 'Downloads'), $Desktop, [Environment]::GetFolderPath('MyDocuments')
+    $zips = @()
+    foreach ($pl in ($places | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
+        foreach ($pat in $ArchivePatterns) { $zips += Get-ChildItem $pl -Filter $pat -File -ErrorAction SilentlyContinue }
+    }
+    return @($zips | Sort-Object FullName -Unique)
+}
+
+# После удачного обновления архивы обработок убираются в корзину: тогда следующий архив из письма
+# сохранится под тем же именем, а не «Obrabotki_1C_dlya_pochty (1).zip», «(2)»... (нумерацию добавляет браузер
+# или почта, если файл с таким именем уже есть). Из корзины архив при необходимости можно восстановить.
+function Remove-UsedArchives {
+    $zips = @(Find-Archives)
+    if ($zips.Count -eq 0) { return }
+    try { Add-Type -AssemblyName Microsoft.VisualBasic } catch { return }
+    $n = 0
+    foreach ($z in $zips) {
+        try {
+            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($z.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
+            $n++
+        } catch { }
+    }
+    if ($n -gt 0) { Say "Архивы обработок из «Загрузок» убраны в корзину ($n): следующий из письма сохранится под тем же именем." }
+}
+
 function Find-Source {
     # 1) архив или папка, перетащенные на ярлык
     if ($env:OBN_ARG -and (Test-Path $env:OBN_ARG)) { return (Get-Item $env:OBN_ARG) }
@@ -223,13 +305,7 @@ function Find-Source {
         return (Get-Item $selfDir)
     }
     # 3) самый свежий архив в Загрузках, на рабочем столе или в Документах
-    $places = @()
-    try { $places += (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path } catch { }
-    $places += (Join-Path $env:USERPROFILE 'Downloads'), $Desktop, [Environment]::GetFolderPath('MyDocuments')
-    $zips = @()
-    foreach ($pl in ($places | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique)) {
-        foreach ($pat in $ArchivePatterns) { $zips += Get-ChildItem $pl -Filter $pat -File -ErrorAction SilentlyContinue }
-    }
+    $zips = @(Find-Archives)
     if ($zips.Count -gt 0) { return ($zips | Sort-Object LastWriteTime -Descending | Select-Object -First 1) }
     # 4) не нашли - спросим
     Warn 'Не нашёл архив с обработками в «Загрузках». Укажите его сами.'
@@ -288,7 +364,17 @@ try {
         }
     }
 
+    # архив для Композита (в нём файл ДЛЯ_КОМПОЗИТА.txt): рабочая база - Композит, отчёт открывается только по Композиту
+    if (Get-ChildItem $unpacked -Recurse -File -Filter 'ДЛЯ_КОМПОЗИТА.txt' -ErrorAction SilentlyContinue | Select-Object -First 1) {
+        # впервые пришёл архив для Композита, а запомнена база не Композита - спросить базу заново
+        if (-not $settings['KompozitOnly'] -and $settings['Base'] -and $settings['BaseName'] -notmatch 'композит|kompozit|composit') {
+            Warn "Запомнена база «$($settings['BaseName'])». Это архив для Композита - выберите базу Композита."
+            $settings.Remove('Base'); $settings.Remove('BaseName')
+        }
+        $settings['KompozitOnly'] = '1'
+    }
     Choose-Base $settings
+    if ($settings['Base'] -and -not $settings['KompozitOnly']) { Choose-Kompozit $settings }
     Save-Settings $settings
 
     $xmls = @(Get-ChildItem $unpacked -Recurse -Filter '*.xml' -File | Where-Object { $_.Directory.Name -eq 'src' })
@@ -343,15 +429,29 @@ try {
 
     # ярлыки на рабочем столе
     Make-Shortcut (Join-Path $Desktop 'Обновить обработки 1С.lnk') $Installed '' "$env:SystemRoot\System32\shell32.dll,238" 'Найти свежий архив в Загрузках и обновить обработки 1С'
+    # «/C Композит» - параметр запуска: ежедневный отчёт тогда показывает данные только по организации Композит
+    $KompozitEpf = @('Otchet_rukovoditelyu.epf', 'Nakladnaya_po_foto.epf', 'Pomoshnik_buhgaltera.epf')
+    $KompozitParam = ' /C Композит'
+    $MainIsKompozit = $settings['KompozitOnly'] -or ($settings['BaseName'] -match 'композит|kompozit|composit')
     foreach ($r in $ready) {
         if ($settings['Base']) {
-            Make-Shortcut (Join-Path $Desktop "$($r.Title).lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['Base']) + " /Execute `"$($r.Epf)`"") "$v8client,0" "Открыть «$($r.Title)» в 1С"
+            $extra = if ($MainIsKompozit -and ($KompozitEpf -contains (Split-Path $r.Epf -Leaf))) { $KompozitParam } else { '' }
+            Make-Shortcut (Join-Path $Desktop "$($r.Title).lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['Base']) + " /Execute `"$($r.Epf)`"" + $extra) "$v8client,0" "Открыть «$($r.Title)» в 1С"
+        }
+    }
+    # Композит: те же обработки, но в базе Композита
+    $kompozitReady = @($ready | Where-Object { $KompozitEpf -contains (Split-Path $_.Epf -Leaf) })
+    if ($settings['KompozitBase'] -and -not $settings['KompozitOnly']) {
+        foreach ($r in $kompozitReady) {
+            Make-Shortcut (Join-Path $Desktop "$($r.Title) - Композит.lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['KompozitBase']) + " /Execute `"$($r.Epf)`"" + $KompozitParam) "$v8client,0" "Открыть «$($r.Title)» в базе Композита"
         }
     }
     if (-not $settings['Base']) {
         Make-Shortcut (Join-Path $Desktop 'Обработки 1С (файлы).lnk') $EpfDir '' "$env:SystemRoot\System32\shell32.dll,3" 'Файлы .epf: открывать в 1С через Файл - Открыть'
     }
     try { Remove-Item $Work -Recurse -Force } catch { }
+    # архив больше не нужен - убираем, чтобы следующий сохранился без «(1)»; при ошибке оставляем для повтора
+    if ($failed.Count -eq 0) { try { Remove-UsedArchives } catch { } }
 
     Write-Host ''
     Write-Host '  ==========================================================' -ForegroundColor Green
@@ -361,9 +461,13 @@ try {
             if ($settings['Base']) { Ok "  «$($r.Title)» - открывает обработку в 1С" }
             else { Ok "  «$($r.Title)»: файл $($r.Epf) - откройте в 1С через Файл - Открыть" }
         }
+        if ($settings['KompozitBase'] -and -not $settings['KompozitOnly']) {
+            foreach ($r in $kompozitReady) { Ok "  «$($r.Title) - Композит» - то же в базе $($settings['KompozitName'])" }
+        }
         Ok '  «Обновить обработки 1С» - когда придёт новый архив.'
         Say 'Если 1С уже открыта, ярлык откроет ещё одно окно 1С. Можно и по-старому: Файл - Открыть,'
         Say "файлы лежат в папке $EpfDir"
+        try { Start-Process explorer.exe $EpfDir } catch { }   # показать папку с новыми файлами
         Say 'Обработка, открытая до обновления, остаётся старой: закройте её и откройте ярлыком заново.'
     }
     if ($failed.Count -gt 0) { Fail ('Не обновлено: ' + ($failed -join ', ')) }
