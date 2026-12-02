@@ -220,7 +220,7 @@ function SpecItems([string]$text) {
     if ($hu.Success -and $hl -notmatch 'вес|масс|объ[её]м') { $hdrUnit = $hu.Groups[1].Value }
     $miss = 0
     $prevLine = ''
-    $pendName = ''; $pendUnit = ''   # «Прессматериал АГ-4В | кг» строкой выше, а «1 | 60 | 392,00 | 16 464,00» — ниже
+    $pendName = ''; $pendUnit = ''   # «Материал ПМ-1 | кг» строкой выше, а «1 | 10 | 100,00 | 1 000,00» — ниже
     for ($j = $start; $j -lt $lines.Count; $j++) {
         $line = (NormNums (LatFix $lines[$j])).Trim().Trim([char[]]' |').Trim()   # пустые крайние ячейки Word («… | 482 000,00 |  | »)
         if ($line -eq '') { continue }
@@ -1107,7 +1107,7 @@ function Find([string]$text) {
             elseif ($maxDays -gt 0) { $r['СрокДней'] = $maxDays; $r['ТипДней'] = $daysType; $r['ЦитатаСрокПоставки'] = 'из столбца «срок» таблицы — самый долгий' }
         }
     }
-    # график поставки по месяцам с количеством («ноябрь 2026 | декабрь 2026» и ниже «3300 | 3300») — для сверки с реализациями
+    # график поставки по месяцам с количеством («ноябрь 2026 | декабрь 2026» и ниже «500 | 500») — для сверки с реализациями
     $sched = SpecSchedule $text
     if ($sched.Count -gt 0) {
         $r['ГрафикПоставки'] = (@($sched | ForEach-Object { '' + $_.Year + '-' + ('{0:D2}' -f $_.Month) + ':' + $_.Qty }) -join ';')
