@@ -139,7 +139,7 @@ def main() -> int:
     out_dir = Path(args[0]) if args else HERE
     out = out_dir / (f"{TOP}_Kompozit.zip" if kompozit else f"{TOP}_dlya_pochty.zip")
     projects = [(src, name) for src, name in PROJECTS
-                if (name in KOMPOZIT_PROJECTS) if kompozit else (name not in KOMPOZIT_ONLY)]
+                if ((name in KOMPOZIT_PROJECTS) if kompozit else (name not in KOMPOZIT_ONLY))]
     readme = README_KOMPOZIT if kompozit else README
     zipfile.ZipInfo._encodeFilenameFlags = _cp866
     stamp = (2026, 11, 24, 12, 0, 0)
