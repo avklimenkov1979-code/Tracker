@@ -140,6 +140,9 @@ function Normalize([string]$t) {
     $t = [regex]::Replace($t, '(?<![\d.,])(\d{1,2})\s([./])(\d{2})\2(\d{4})(?!\d)', '$1$2$3$2$4')
     # ноль, распознанный как скобки: «5() %» = «50 %»
     $t = [regex]::Replace($t, '(?<=\d)\(\)(?=\s*%)', '0')
+    # OCR в сроках: «рабочих дией» = «дней»; «в течениеЗО (рабочих)» = «в течение 30»
+    $t = [regex]::Replace($t, '(?<![А-Яа-яЁё])ди[её]й(?![А-Яа-яЁё])', 'дней')
+    $t = [regex]::Replace($t, '(?i)(течени[еия])\s*([ЗзОо3][ЗзОо0-9]?)(?=\s*\()', { param($m) $m.Groups[1].Value + ' ' + ($m.Groups[2].Value -replace '[Зз]', '3' -replace '[Оо]', '0') })
     # знак № перед номером с буквы: «N2 А/1/2026»
     $t = [regex]::Replace($t, '(?<![A-Za-zА-Яа-яЁё0-9])\.?N[29Q](?=\s+[А-ЯЁA-Z]{1,3}[/\-]\d)', '№')
     # знак № в распознавании: «N2 15», «.N9 1», «NQ 3», «Jf2 48»; слитно после «помещение», «договор» и т. п.: «помещение N21» = «№1»
@@ -310,6 +313,49 @@ function SpecItems([string]$text) {
                 TermDays = $(if ($term) { $term.Days } else { 0 }); TermType = $(if ($term) { $term.Type } else { '' })
             })
         if ($res.Count -ge 60) { break }
+    }
+    return , $res
+}
+# ---------- график поставки по месяцам: шапка «… | ноябрь 2026 г. | декабрь 2026 г.», ниже строки с количеством по месяцам ----------
+function SpecSchedule([string]$text) {
+    $res = New-Object Collections.ArrayList
+    $lines = @($text -split "\r?\n")
+    $mn = @('январ', 'феврал', 'март', 'апрел', 'ма', 'июн', 'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр')
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $ln = LatFix $lines[$i]
+        if ($ln.IndexOf(' | ') -lt 0) { continue }
+        $cells = @($ln -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $months = New-Object Collections.ArrayList
+        foreach ($c in $cells) {
+            $x = [regex]::Match($c, '^\W*(январ\w*|феврал\w*|март\w*|апрел\w*|ма[йя]\w*|июн\w*|июл\w*|август\w*|сентябр\w*|октябр\w*|ноябр\w*|декабр\w*)[\s.,]*(\d{4})\s*(?:г\b\.?|года)?\W*$', 'IgnoreCase')
+            if (-not $x.Success) { continue }
+            $low = $x.Groups[1].Value.ToLower(); $mm = 0
+            for ($k = 0; $k -lt 12; $k++) { if ($low.StartsWith($mn[$k]) -and -not ($k -eq 4 -and $low.StartsWith('мар'))) { $mm = $k + 1; break } }
+            if ($mm -gt 0) { [void]$months.Add(@([int]$x.Groups[2].Value, $mm)) }
+        }
+        if ($months.Count -eq 0) { continue }
+        # один месяц в строке — только в шапке («Наименование | Ед. | декабрь 2026»), а не в строке позиции со сроком
+        if ($months.Count -eq 1 -and $ln -notmatch '(?i)наимен|товар|продукц|месяц|период|срок|ед\.?\s*изм') { continue }
+        $qty = New-Object 'double[]' $months.Count; $found = 0
+        for ($j = $i + 1; $j -lt [Math]::Min($i + 14, $lines.Count); $j++) {
+            $l2 = (NormNums (LatFix $lines[$j])).Trim().Trim([char[]]' |').Trim()
+            if ($l2 -match '(?i)^(?:\|\s*)*(?:итого|всего)') { break }
+            if ($l2.IndexOf(' | ') -lt 0) { if ($found -gt 0 -and $l2 -match '^\s*\d{1,2}\.\s*[А-ЯЁ]') { break }; continue }
+            $c2 = @($l2 -split '\s\|\s' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+            $nums = New-Object Collections.ArrayList
+            for ($k = $c2.Count - 1; $k -ge 0 -and $nums.Count -lt $months.Count; $k--) {
+                if ($c2[$k] -match '^[-–—]$') { $nums.Insert(0, 0.0); continue }
+                $v = CellNumber $c2[$k]
+                if ($v -eq $null) { break }
+                $nums.Insert(0, [double]$v)
+            }
+            if ($nums.Count -ne $months.Count -or $c2.Count -le $months.Count) { if ($found -gt 0) { break }; continue }
+            for ($k = 0; $k -lt $months.Count; $k++) { $qty[$k] += $nums[$k] }
+            $found++
+        }
+        if ($found -eq 0) { continue }
+        for ($k = 0; $k -lt $months.Count; $k++) { [void]$res.Add([pscustomobject]@{ Year = $months[$k][0]; Month = $months[$k][1]; Qty = $qty[$k] }) }
+        break
     }
     return , $res
 }
@@ -938,7 +984,10 @@ function Find([string]$text) {
     }
 
     # ---- СРОК ОПЛАТЫ (отдельно от поставки) ----
-    foreach ($m in [regex]::Matches($flat, '(?:оплат\w*|оплач\w*|расч[её]т\w*\s+(?:за\s+товар|производ)|плат[её]ж\w*\s+(?:за\s+товар|производ)|отсрочк\w*(?:\s+(?:платеж|оплат)\w*)?|авансов\w*\s+плат[её]ж\w*)' + $GAP + '(\d{1,3})\)?(?:\s*-?\s*(?:х|ти|ми|и|ух|ех|ёх)\b)?\s*(?:\([^)]{0,40}\)\s*)?(рабоч\w*|раб\.?|р\.|календарн\w*|кал\.?|к\.|банковск\w*|банк\.?|б\.)?\s*(дн\w*|день|д\.)', $opt)) {
+    $payMs = @([regex]::Matches($flat, '(?:оплат\w*|оплач\w*|расч[её]т\w*\s+(?:за\s+товар|производ)|плат[её]ж\w*\s+(?:за\s+товар|производ)|отсрочк\w*(?:\s+(?:платеж|оплат)\w*)?|авансов\w*\s+плат[её]ж\w*)' + $GAP + '(\d{1,3})\)?(?:\s*-?\s*(?:х|ти|ми|и|ух|ех|ёх)\b)?\s*(?:\([^)]{0,40}\)\s*)?(рабоч\w*|раб\.?|р\.|календарн\w*|кал\.?|к\.|банковск\w*|банк\.?|б\.)?\s*(дн\w*|день|д\.)', $opt))
+    # «предоплата 50 % в течение 15 дней со счёта. Оставшиеся 50 % — в течение 30 дней с отгрузки»: срок оплаты — остатка (окончательного расчёта)
+    $restMs = @($payMs | Where-Object { $flat.Substring([Math]::Max(0, $_.Index - 60), [Math]::Min(60, $_.Index)) -match '(?i)оставш|окончательн|остат' })
+    foreach ($m in @($restMs + @($payMs | Where-Object { $restMs -notcontains $_ }))) {
         # «по факту поставки / после поставки в течение 30 дней» — это срок оплаты; другое упоминание поставки в промежутке — срок поставки
         $evRx = '(?:после|по\s+факту|по\s+мере|с\s+(?:момента|даты|дня)|со\s+дня)\s+(?:\S+\s+){0,2}?(?:постав|отгруз)\w*'
         $gev = $m.Groups[1].Value -match $evRx
@@ -947,6 +996,7 @@ function Find([string]$text) {
         $r['СрокОплатыДней'] = [int]$m.Groups[2].Value
         $t = $m.Groups[3].Value.ToLower()
         $r['ТипДнейОплаты'] = 'календарных'; if ($t.StartsWith('р') -or $t.StartsWith('б')) { $r['ТипДнейОплаты'] = 'рабочих' }
+        if ($t -eq '' -and $m.Value -match '(?i)\(\s*(?:рабоч|банковск)') { $r['ТипДнейОплаты'] = 'рабочих' }   # «в течение 30 (рабочих) дней»
         $tail = $flat.Substring($m.Index + $m.Length, [Math]::Min(150, $flat.Length - $m.Index - $m.Length))
         $cut = [regex]::Match($tail, '\.\s+[а-яё]?[А-ЯЁ]|\.\s+\d{1,2}\.|;'); if ($cut.Success) { $tail = $tail.Substring(0, $cut.Index) }
         $tail = $tail.ToLower()
@@ -1057,6 +1107,16 @@ function Find([string]$text) {
             elseif ($maxDays -gt 0) { $r['СрокДней'] = $maxDays; $r['ТипДней'] = $daysType; $r['ЦитатаСрокПоставки'] = 'из столбца «срок» таблицы — самый долгий' }
         }
     }
+    # график поставки по месяцам с количеством («ноябрь 2026 | декабрь 2026» и ниже «3300 | 3300») — для сверки с реализациями
+    $sched = SpecSchedule $text
+    if ($sched.Count -gt 0) {
+        $r['ГрафикПоставки'] = (@($sched | ForEach-Object { '' + $_.Year + '-' + ('{0:D2}' -f $_.Month) + ':' + $_.Qty }) -join ';')
+        if (-not $r['СрокПоставкиДо'] -and -not $r['СрокДней']) {
+            $last = $sched[$sched.Count - 1]
+            $r['СрокПоставкиДо'] = (Get-Date -Year $last.Year -Month $last.Month -Day 1).AddMonths(1).AddDays(-1).ToString('yyyy-MM-dd')
+            $r['ЦитатаСрокПоставки'] = 'по графику: ' + (@($sched | ForEach-Object { ('{0:D2}' -f $_.Month) + '.' + $_.Year + ' — ' + (Fmt $_.Qty) }) -join '; ')
+        }
+    }
     # график поставки отдельной таблицей — конец последнего месяца / последняя дата (до раздела оплаты; даты «от …» не берём)
     if (-not $r['СрокПоставкиДо'] -and -not $r['СрокДней']) {
         $g = [regex]::Match($text, 'график\w*\s+(?:поставки|поставок|отгрузки|отгрузок)|^\s*(?:месяц|период)(?:\s+(?:поставки|отгрузки))?\s*\|', [Text.RegularExpressions.RegexOptions]'IgnoreCase, Multiline')
@@ -1083,8 +1143,8 @@ function Find([string]$text) {
     # начало текста — для проверки, что распознано
     $r['НачалоТекста'] = $flat.Substring(0, [Math]::Min(300, $flat.Length))
     # предоплата: «30% предоплата», иначе «предоплата … 30%» (не через НДС и не через конец предложения)
-    $m = [regex]::Match($flat, '(?<![\d.,])(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент\w*)\s*(?:-\s*)?(?:предоплат|предварительн\w*\s+оплат|аванс)', $opt)
-    if (-not $m.Success) { $m = [regex]::Match($flat, '(?:предоплат|предварительн\w*\s+оплат|авансов\w*\s+платеж|аванс)\w*(?:(?!ндс)[^%.;]){0,100}?(?<![\d.,])(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент\w*)', $opt) }
+    $m = [regex]::Match($flat, '(?<![\d.,])(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент\w*)\s*(?:-\s*)?(?:предоплат|предвар\w*\s+оплат|аванс)', $opt)
+    if (-not $m.Success) { $m = [regex]::Match($flat, '(?:предоплат|предвар\w*\s+оплат|авансов\w*\s+платеж|аванс)\w*(?:(?!ндс)[^%.;]){0,100}?(?<![\d.,])(\d{1,3})\s*(?:\([^)]{0,30}\)\s*)?(?:%|процент\w*)', $opt) }
     if ($m.Success) { $r['Предоплата'] = [int]$m.Groups[1].Value }
     elseif ($flat -match '(?i)100\s*%\s*предоплат|предоплат\w*\s+в\s+размере\s+100|предоплат\w*\s+в\s+полном\s+объ[её]ме|полн\w*\s+предоплат|предварительн\w*\s+оплат\w*\s+в\s+полном\s+объ[её]ме') { $r['Предоплата'] = 100 }
     # предоплата этапом: «1-й этап — 40 %», «Первый платёж в размере 30 %», «Этап 1: 50%» (не «1 этап — 50% по факту поставки»)
