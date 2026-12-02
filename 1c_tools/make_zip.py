@@ -71,6 +71,8 @@ README = """ОБРАБОТКИ 1С: ЕЖЕДНЕВНЫЙ ОТЧЁТ, НАКЛА�
 
 # Композит — отдельная база ERP: только то, что там нужно
 KOMPOZIT_PROJECTS = ["Otchet_rukovoditelyu", "Nakladnaya_po_foto", "Pomoshnik_buhgaltera"]
+# Только для Композита: в общий архив СЗС не кладутся (Композит и СЗС — разные базы, не смешивать)
+KOMPOZIT_ONLY = ["Pomoshnik_buhgaltera"]
 README_KOMPOZIT = """ОБРАБОТКИ 1С ДЛЯ КОМПОЗИТА: ЕЖЕДНЕВНЫЙ ОТЧЁТ, НАКЛАДНАЯ ПО ФОТО, ПОМОЩНИК БУХГАЛТЕРА
 
 ПЕРВЫЙ РАЗ (один раз на этом компьютере):
@@ -136,7 +138,8 @@ def main() -> int:
     args = [a for a in args if a != "--kompozit"]
     out_dir = Path(args[0]) if args else HERE
     out = out_dir / (f"{TOP}_Kompozit.zip" if kompozit else f"{TOP}_dlya_pochty.zip")
-    projects = [(src, name) for src, name in PROJECTS if not kompozit or name in KOMPOZIT_PROJECTS]
+    projects = [(src, name) for src, name in PROJECTS
+                if (name in KOMPOZIT_PROJECTS) if kompozit else (name not in KOMPOZIT_ONLY)]
     readme = README_KOMPOZIT if kompozit else README
     zipfile.ZipInfo._encodeFilenameFlags = _cp866
     stamp = (2026, 11, 24, 12, 0, 0)
