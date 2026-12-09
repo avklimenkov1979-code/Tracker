@@ -249,6 +249,76 @@ function Hash-Folder($dir) {
     return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($sb.ToString()))).Replace('-', '')
 }
 
+# Запуск обработки ярлыком без второй копии 1С: если эта база уже открыта - окно 1С выводится вперёд и обработка
+# открывается в нём (Ctrl+O, путь к .epf); иначе 1С запускается как раньше (/Execute). Для режима Композита
+# в уже открытой базе ежедневный отчёт включает его по метке obrabotki1c_kompozit.txt во временной папке.
+$LauncherText = @'
+param([string]$Cfg)
+$ErrorActionPreference = 'Continue'
+$c = @{}
+foreach ($l in [IO.File]::ReadAllLines($Cfg, [Text.Encoding]::UTF8)) { $i = $l.IndexOf('='); if ($i -gt 0) { $c[$l.Substring(0, $i)] = $l.Substring($i + 1) } }
+$exe = $c['Exe']; $conn = $c['Conn']; $epf = $c['Epf']; $extra = $c['Extra']; $name = $c['Name']
+$keys = @()
+foreach ($m in [regex]::Matches($conn, '(?i)\b(File|Srvr|Ref)\s*=\s*"?([^";]+)"?')) { $k = $m.Groups[2].Value.Trim().TrimEnd('\'); if ($k) { $keys += $k } }
+$found = $null
+$procs = @()
+try { $procs = @(Get-CimInstance Win32_Process -Filter "Name='1cv8c.exe' OR Name='1cv8.exe'" -ErrorAction Stop) } catch { $procs = @() }
+foreach ($p in $procs) {
+    $cl = [string]$p.CommandLine
+    if ($cl -match '(?i)\b(DESIGNER|CONFIG)\b') { continue }
+    $ok = $false
+    if ($cl -and $keys.Count -gt 0) {
+        $ok = $true
+        foreach ($k in $keys) { if ($cl.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $ok = $false } }
+    }
+    if (-not $ok -and $cl -and $name -and $cl.IndexOf('/IBName', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $cl.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $ok = $true }
+    if (-not $ok -and -not $cl -and $name) {
+        try { $t = (Get-Process -Id $p.ProcessId -ErrorAction Stop).MainWindowTitle; if ($t -and $t.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $ok = $true } } catch { }
+    }
+    if ($ok) { $found = $p.ProcessId; break }
+}
+if (-not $found) {
+    $q = '"' + ($conn -replace '"', '""') + '"'
+    Start-Process -FilePath $exe -ArgumentList ("ENTERPRISE /IBConnectionString $q /Execute `"$epf`" $extra").Trim()
+    exit
+}
+if ($extra -match '(?i)композит') {
+    try { [IO.File]::WriteAllText((Join-Path ([IO.Path]::GetTempPath()) 'obrabotki1c_kompozit.txt'), (Get-Date -Format 's')) } catch { }
+}
+Add-Type -Namespace Obr1C -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int c); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);'
+$ws = New-Object -ComObject WScript.Shell
+$h = [IntPtr]::Zero
+try { $h = (Get-Process -Id $found -ErrorAction Stop).MainWindowHandle } catch { }
+if ($h -ne [IntPtr]::Zero) {
+    if ([Obr1C.Win]::IsIconic($h)) { [void][Obr1C.Win]::ShowWindowAsync($h, 9) }
+    [void][Obr1C.Win]::SetForegroundWindow($h)
+}
+[void]$ws.AppActivate([int]$found)
+Start-Sleep -Milliseconds 800
+$old = $null
+try { $old = Get-Clipboard -Raw -ErrorAction Stop } catch { }
+Set-Clipboard -Value $epf
+$ws.SendKeys('^o')
+Start-Sleep -Milliseconds 1500
+$ws.SendKeys('^v')
+Start-Sleep -Milliseconds 400
+$ws.SendKeys('{ENTER}')
+Start-Sleep -Seconds 2
+if ($old) { try { Set-Clipboard -Value $old } catch { } }
+'@
+$Launcher = Join-Path $HomeDir 'otkryt_1c.ps1'
+
+# Ярлык обработки через запускатель: параметры - в файле yarlyki\<имя>.txt (строка подключения с кавычками в ярлык не идёт)
+function Make-1CShortcut($path, $exe, $conn, $epf, $extra, $baseName, $cfgName, $description) {
+    [IO.File]::WriteAllText($Launcher, $LauncherText.Replace("`r`n", "`n").Replace("`n", "`r`n"), (New-Object Text.UTF8Encoding $true))
+    $cfgDir = Join-Path $HomeDir 'yarlyki'
+    if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
+    $cfg = Join-Path $cfgDir "$cfgName.txt"
+    [IO.File]::WriteAllLines($cfg, [string[]]@("Exe=$exe", "Conn=$conn", "Epf=$epf", "Extra=$($extra.Trim())", "Name=$baseName"), (New-Object Text.UTF8Encoding $true))
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    Make-Shortcut $path $ps ("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Launcher`" `"$cfg`"") "$exe,0" $description
+}
+
 function Make-Shortcut($path, $target, $arguments, $icon, $description) {
     $sh = New-Object -ComObject WScript.Shell
     $lnk = $sh.CreateShortcut($path)
@@ -436,14 +506,14 @@ try {
     foreach ($r in $ready) {
         if ($settings['Base']) {
             $extra = if ($MainIsKompozit -and ($KompozitEpf -contains (Split-Path $r.Epf -Leaf))) { $KompozitParam } else { '' }
-            Make-Shortcut (Join-Path $Desktop "$($r.Title).lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['Base']) + " /Execute `"$($r.Epf)`"" + $extra) "$v8client,0" "Открыть «$($r.Title)» в 1С"
+            Make-1CShortcut (Join-Path $Desktop "$($r.Title).lnk") $v8client $settings['Base'] $r.Epf $extra $settings['BaseName'] ([IO.Path]::GetFileNameWithoutExtension($r.Epf) + '_main') "Открыть «$($r.Title)» в 1С (если база уже открыта - в ней, без второй копии)"
         }
     }
     # Композит: те же обработки, но в базе Композита
     $kompozitReady = @($ready | Where-Object { $KompozitEpf -contains (Split-Path $_.Epf -Leaf) })
     if ($settings['KompozitBase'] -and -not $settings['KompozitOnly']) {
         foreach ($r in $kompozitReady) {
-            Make-Shortcut (Join-Path $Desktop "$($r.Title) - Композит.lnk") $v8client ("ENTERPRISE /IBConnectionString " + (Quote-Conn $settings['KompozitBase']) + " /Execute `"$($r.Epf)`"" + $KompozitParam) "$v8client,0" "Открыть «$($r.Title)» в базе Композита"
+            Make-1CShortcut (Join-Path $Desktop "$($r.Title) - Композит.lnk") $v8client $settings['KompozitBase'] $r.Epf $KompozitParam $settings['KompozitName'] ([IO.Path]::GetFileNameWithoutExtension($r.Epf) + '_kompozit') "Открыть «$($r.Title)» в базе Композита (если она уже открыта - в ней, без второй копии)"
         }
     }
     if (-not $settings['Base']) {
@@ -465,7 +535,7 @@ try {
             foreach ($r in $kompozitReady) { Ok "  «$($r.Title) - Композит» - то же в базе $($settings['KompozitName'])" }
         }
         Ok '  «Обновить обработки 1С» - когда придёт новый архив.'
-        Say 'Если 1С уже открыта, ярлык откроет ещё одно окно 1С. Можно и по-старому: Файл - Открыть,'
+        Say 'Если эта база 1С уже открыта, ярлык откроет обработку в ней, без второй копии. Можно и по-старому: Файл - Открыть,'
         Say "файлы лежат в папке $EpfDir"
         try { Start-Process explorer.exe $EpfDir } catch { }   # показать папку с новыми файлами
         Say 'Обработка, открытая до обновления, остаётся старой: закройте её и откройте ярлыком заново.'
