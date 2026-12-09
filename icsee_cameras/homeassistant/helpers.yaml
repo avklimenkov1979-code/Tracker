@@ -1,0 +1,11 @@
+# Помощники для паузы между уведомлениями (по одному на камеру).
+# Добавьте в configuration.yaml (или создайте вручную:
+# Настройки → Устройства и службы → Помощники → Текст,
+# с ID input_text.icsee_last_kamera_1 и input_text.icsee_last_kamera_2).
+input_text:
+  icsee_last_kamera_1:
+    name: "iCSee: последнее уведомление, камера 1"
+    max: 20
+  icsee_last_kamera_2:
+    name: "iCSee: последнее уведомление, камера 2"
+    max: 20

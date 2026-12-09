@@ -1,0 +1,47 @@
+# Автоматизация Home Assistant: человек на камере → фото в Telegram.
+# Вставьте в automations.yaml или: Настройки → Автоматизации → Создать →
+# ⋮ → «Редактировать в YAML» и вставьте содержимое (без дефиса в начале).
+#
+# Нужно заранее: MQTT (Mosquitto), Frigate и интеграция Telegram bot
+# (см. README.md).
+
+- id: icsee_person_telegram
+  alias: "Камеры iCSee: человек → Telegram"
+  description: "Присылает снимок, когда Frigate видит человека"
+  mode: parallel
+  max: 4
+  triggers:
+    - trigger: mqtt
+      topic: frigate/events
+  conditions:
+    - condition: template
+      value_template: >
+        {{ trigger.payload_json.type == 'new'
+           and trigger.payload_json.after.label == 'person'
+           and not trigger.payload_json.after.false_positive }}
+    # Не чаще одного сообщения в минуту с каждой камеры
+    - condition: template
+      value_template: >
+        {% set cam = trigger.payload_json.after.camera %}
+        {% set last = states('input_text.icsee_last_' ~ cam) %}
+        {{ last in ['unknown', 'unavailable', '']
+           or (as_timestamp(now()) - (last | float(0))) > 60 }}
+  actions:
+    - variables:
+        camera: "{{ trigger.payload_json.after.camera }}"
+        event_id: "{{ trigger.payload_json.after.id }}"
+        camera_name: >
+          {{ {'kamera_1': 'Камера 1', 'kamera_2': 'Камера 2'}.get(camera, camera) }}
+    - action: input_text.set_value
+      target:
+        entity_id: "input_text.icsee_last_{{ camera }}"
+      data:
+        value: "{{ as_timestamp(now()) | int }}"
+    # Пара секунд, чтобы Frigate выбрал лучший кадр с человеком
+    - delay: "00:00:03"
+    - action: telegram_bot.send_photo
+      data:
+        # Адрес Frigate изнутри Home Assistant (дополнение). Если Frigate
+        # стоит отдельно — http://IP_FRIGATE:5000
+        url: "http://ccab4aaf-frigate:5000/api/events/{{ event_id }}/snapshot.jpg?bbox=1"
+        caption: "🚶 {{ camera_name }}: человек, {{ now().strftime('%d.%m %H:%M:%S') }}"

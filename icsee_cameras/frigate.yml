@@ -1,0 +1,92 @@
+# Frigate: две камеры iCSee с распознаванием людей.
+# Куда класть (дополнение Frigate в Home Assistant):
+#   /addon_configs/ccab4aaf_frigate/config.yml
+# Замените IP_КАМЕРЫ_1, IP_КАМЕРЫ_2, ПАРОЛЬ и данные MQTT на свои.
+
+mqtt:
+  enabled: true
+  host: core-mosquitto        # дополнение Mosquitto broker в Home Assistant
+  port: 1883
+  user: frigate               # пользователь Home Assistant для MQTT
+  password: ПАРОЛЬ_MQTT
+
+# go2rtc один раз забирает поток с камеры и раздаёт его Frigate:
+# камеры iCSee (Xiongmai) плохо держат несколько подключений сразу.
+# stream=0 — основной поток (высокое качество), stream=1 — дополнительный (для анализа).
+# Если пароль в iCSee пустой, оставьте "password=&".
+go2rtc:
+  streams:
+    kamera_1:
+      - "rtsp://IP_КАМЕРЫ_1:554/user=admin&password=ПАРОЛЬ&channel=1&stream=0.sdp?real_stream"
+    kamera_1_sub:
+      - "rtsp://IP_КАМЕРЫ_1:554/user=admin&password=ПАРОЛЬ&channel=1&stream=1.sdp?real_stream"
+    kamera_2:
+      - "rtsp://IP_КАМЕРЫ_2:554/user=admin&password=ПАРОЛЬ&channel=1&stream=0.sdp?real_stream"
+    kamera_2_sub:
+      - "rtsp://IP_КАМЕРЫ_2:554/user=admin&password=ПАРОЛЬ&channel=1&stream=1.sdp?real_stream"
+
+# Нейросеть. "cpu" работает везде, но медленно.
+# Intel (NUC, мини-ПК): замените на  type: openvino / device: GPU  (см. README).
+# Google Coral USB:     замените на  type: edgetpu / device: usb.
+detectors:
+  cpu1:
+    type: cpu
+    num_threads: 3
+
+# Что искать: только людей. Порог отсекает тени, кошек, ветки и дождь.
+objects:
+  track:
+    - person
+  filters:
+    person:
+      min_area: 1500          # слишком маленькие «люди» вдали — игнор
+      min_score: 0.5
+      threshold: 0.72         # уверенность сети, с которой событие засчитывается
+
+snapshots:
+  enabled: true               # кадр с человеком — его и пришлёт Telegram
+  bounding_box: true
+  crop: false
+  retain:
+    default: 14               # хранить кадры 14 дней
+
+record:
+  enabled: false              # видео не пишем; включите, если нужны клипы
+
+review:
+  alerts:
+    labels:
+      - person
+
+cameras:
+  kamera_1:
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/kamera_1_sub
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+        - path: rtsp://127.0.0.1:8554/kamera_1
+          input_args: preset-rtsp-restream
+          roles:
+            - record
+    detect:
+      enabled: true
+      fps: 5
+    # Чтобы не реагировать на улицу/дорогу, нарисуйте маску в веб-интерфейсе
+    # Frigate: Настройки → Маски и зоны.
+
+  kamera_2:
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/kamera_2_sub
+          input_args: preset-rtsp-restream
+          roles:
+            - detect
+        - path: rtsp://127.0.0.1:8554/kamera_2
+          input_args: preset-rtsp-restream
+          roles:
+            - record
+    detect:
+      enabled: true
+      fps: 5
