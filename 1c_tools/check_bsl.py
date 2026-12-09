@@ -404,6 +404,43 @@ def check_file(path: Path):
             if m:
                 add(n, f"«{m.group(1)}» — свойство формы, присваивать нельзя: переименуйте переменную")
 
+    # реквизиты формы верхнего уровня (Новый РеквизитФормы("Имя", Тип) без пути) — присваивать им как переменной
+    # в &НаСервере / &НаКлиенте нельзя: «Ошибка при установке значения атрибута контекста (Имя)»
+    if is_form:
+        form_attrs = set()
+        for raw in text.splitlines():
+            k = raw.find("РеквизитФормы(")
+            if k < 0:
+                continue
+            args, depth, cur, quote = [], 0, "", False
+            for ch in raw[k + len("РеквизитФормы("):]:
+                if ch == '"':
+                    quote = not quote
+                if not quote and ch == "(":
+                    depth += 1
+                if not quote and ch == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                if not quote and ch == "," and depth == 0:
+                    args.append(cur.strip()); cur = ""
+                    continue
+                cur += ch
+            args.append(cur.strip())
+            name = args[0].strip('"')
+            attr_path = args[2] if len(args) > 2 else ""
+            if re.fullmatch(r"[\wА-Яа-яЁё]+", name) and attr_path in ("", '""'):
+                form_attrs.add(name)
+        ctx = None
+        for n, line in enumerate(lines, 1):
+            s = line.strip()
+            if s.startswith("&"):
+                ctx = s[1:]
+                continue
+            m = re.match(r"\s*([\wА-Яа-яЁё]+)\s*=(?!=)", line)
+            if m and m.group(1) in form_attrs and ctx != "НаСервереБезКонтекста":
+                add(n, f"«{m.group(1)}» — реквизит формы, а не переменная: переименуйте переменную")
+
     # баланс блоков
     depth_stack = []
     region_stack = []
