@@ -71,8 +71,14 @@ function Mask-Private([string]$t) {
 
 function Finish($code) {
     Write-Host ''
-    Read-Host '  Нажмите Enter, чтобы закрыть окно' | Out-Null
-    exit $code
+    # всё обновилось - окно закрывается само; при ошибке ждёт Enter, чтобы можно было прочитать и сфотографировать
+    if ($code -eq 0) {
+        Write-Host '  Окно закроется через 5 секунд.'
+        Start-Sleep -Seconds 5
+    } else {
+        Read-Host '  Нажмите Enter, чтобы закрыть окно' | Out-Null
+    }
+    [Environment]::Exit($code)
 }
 
 function Load-Settings {
