@@ -191,6 +191,52 @@ def clean_lines(text: str):
     return result
 
 
+def _split_top(s):
+    out, depth, cur, q = [], 0, "", False
+    for ch in s:
+        if ch == '"':
+            q = not q
+        if not q:
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth -= 1
+            if ch == "," and depth == 0:
+                out.append(cur)
+                cur = ""
+                continue
+        cur += ch
+    out.append(cur)
+    return out
+
+
+def structure_value_mismatches(text):
+    """Новый Структура("ключи", значения...) — значений больше, чем ключей."""
+    res = []
+    for m in re.finditer(r"Новый\s+Структура\(", text):
+        i = m.end()
+        depth, q, j = 1, False, i
+        while j < len(text) and depth > 0:
+            ch = text[j]
+            if ch == '"':
+                q = not q
+            elif not q and ch == "(":
+                depth += 1
+            elif not q and ch == ")":
+                depth -= 1
+            j += 1
+        args = _split_top(text[i:j - 1])
+        if len(args) < 2:
+            continue
+        k = args[0].strip()
+        if not (k.startswith('"') and k.endswith('"')) or '"' in k[1:-1]:
+            continue
+        keys = [x for x in k[1:-1].split(",") if x.strip()]
+        if len(args) - 1 > len(keys):
+            res.append((text[:m.start()].count("\n") + 1, k, len(args) - 1))
+    return res
+
+
 def check_file(path: Path):
     text = path.read_text(encoding="utf-8-sig")
     lines = clean_lines(text)
@@ -199,6 +245,11 @@ def check_file(path: Path):
 
     def add(n, msg):
         problems.append(f"{path.relative_to(ROOT)}:{n}: {msg}")
+
+    # Новый Структура("А, Б", з1, з2, з3): значений больше, чем ключей — лишнее значение пропадает,
+    # а обращение к «третьему» полю падает «поле объекта не обнаружено»
+    for n, k, cnt in structure_value_mismatches(text):
+        add(n, f"Новый Структура({k}): ключей {len(k.strip('\"').split(','))}, значений {cnt} — значение без ключа")
 
     # объявленные методы
     declared = {}
