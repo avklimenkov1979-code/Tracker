@@ -305,11 +305,12 @@ def check_file(path: Path):
     # Свернуть() оставляет только перечисленные колонки: колонка, добавленная до свёртки и не перечисленная,
     # пропадает, и обращение к ней потом даёт «Поле объекта не обнаружено»
     starts = [i for i, l in enumerate(lines) if re.match(r"\s*(?:Асинх\s+)?(?:Процедура|Функция)\s", l)] + [len(lines)]
+    raw_lines = text.splitlines()
     for k in range(len(starts) - 1):
         body = range(starts[k], starts[k + 1])
         added = {}
         for i in body:
-            raw = text.splitlines()[i] if i < len(text.splitlines()) else ""
+            raw = raw_lines[i] if i < len(raw_lines) else ""
             m = re.search(r"([\wА-Яа-яЁё]+)\.Колонки\.Добавить\(\s*\"([\wА-Яа-яЁё]+)\"", raw)
             if m:
                 added.setdefault(m.group(1), {})[m.group(2)] = i
